@@ -5,6 +5,8 @@ import subprocess
 import argparse
 import os
 
+import phases
+
 # --- Constants ---
 ASPECT_RATIO = 9 / 16
 
@@ -41,8 +43,9 @@ _face_cascade = None
 def get_yolo_model():
     global _model
     if _model is None:
-        from ultralytics import YOLO
-        _model = YOLO('yolov8n.pt')
+        with phases.timed("people.load"):
+            from ultralytics import YOLO
+            _model = YOLO('yolov8n.pt')
     return _model
 
 def get_face_cascade():
@@ -76,7 +79,9 @@ def _detect_people_in_frame(frame):
     prop they are reacting to.
     """
     import cv2
-    results = get_yolo_model()([frame], verbose=False)
+    model = get_yolo_model()
+    with phases.timed("people.yolo"):
+        results = model([frame], verbose=False)
     detected = []
     objects = []
     for result in results:
@@ -89,9 +94,10 @@ def _detect_people_in_frame(frame):
             if cls_id != 0:
                 continue
             person_box = [x1, y1, x2, y2]
-            person_roi_gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-            faces = get_face_cascade().detectMultiScale(
-                person_roi_gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+            with phases.timed("people.faces"):
+                person_roi_gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+                faces = get_face_cascade().detectMultiScale(
+                    person_roi_gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
             face_box = None
             if len(faces) > 0:
                 fx, fy, fw, fh = faces[0]
@@ -141,8 +147,10 @@ def analyze_scene_content(video_path, scene_start_time, scene_end_time, samples=
     per_frame_detections = []
     object_boxes = []
     for fn in frame_numbers:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, fn)
-        ret, frame = cap.read()
+        # A seek decodes forward from the keyframe before the sample.
+        with phases.timed("people.read"):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fn)
+            ret, frame = cap.read()
         if not ret:
             continue
         people, objs = _detect_people_in_frame(frame)
@@ -1946,6 +1954,7 @@ def cli():
     from tqdm import tqdm
 
     script_start_time = time.time()
+    phases.reset()
 
     input_video = args.input
     final_output_video = args.output
@@ -2007,7 +2016,9 @@ def cli():
     if is_variable_frame_rate(input_video):
         print("⚠️  Variable frame rate detected — normalizing to constant frame rate first...")
         duration = media_info.get('duration', 0) if media_info else 0
-        if normalize_to_cfr(input_video, temp_cfr_input, total_duration=duration):
+        with phases.timed("normalize"):
+            normalized = normalize_to_cfr(input_video, temp_cfr_input, total_duration=duration)
+        if normalized:
             input_video = temp_cfr_input
             print("✅ VFR normalization complete.")
         else:
@@ -2033,6 +2044,7 @@ def cli():
     detected = len(scenes)
     scenes = merge_short_scenes(scenes, args.min_scene_sec)
     step_end_time = time.time()
+    phases.add("detect", step_end_time - step_start_time)
     if len(scenes) != detected:
         print(f"   {detected - len(scenes)} scenes under {args.min_scene_sec:.1f}s "
               f"folded into their neighbors ({len(scenes)} remain)")
@@ -2082,6 +2094,8 @@ def cli():
             'strategy': strategy,
             'target_box': target_box
         })
+    people_end_time = time.time()
+    phases.add("people", people_end_time - step_start_time)
     speaker_debug = {}
     # Forced wide/center framing has no subject to follow — skip speaker ASD.
     speaker_focus_enabled = (
@@ -2104,6 +2118,8 @@ def cli():
             zoom_faces=args.face_zoom > 0,
             focus_start_frame=focus_start_frame,
             focus_end_frame=focus_end_frame)
+    speaker_end_time = time.time()
+    phases.add("speaker", speaker_end_time - people_end_time)
     face_zoom_count = plan_face_zoom(
         scenes_analysis, original_width, original_height,
         face_fraction=args.face_zoom, max_upscale=args.face_zoom_max_upscale)
@@ -2137,6 +2153,7 @@ def cli():
     )
     zoom_duration = args.zoom_duration if args.zoom_duration is not None else args.pan_duration
     step_end_time = time.time()
+    phases.add("plan", step_end_time - speaker_end_time)
     print(f"✅ Scene analysis complete in {step_end_time - step_start_time:.2f}s.")
 
     print("\n📋 Step 3: Generated Processing Plan")
@@ -2234,6 +2251,8 @@ def cli():
     # number confirms the packet count, so the file is not decoded again.
     total_frames = readable_frame_count(
         input_video, expected=scenes[-1][1].get_frames())
+    count_end_time = time.time()
+    phases.add("count", count_end_time - step_start_time)
     if total_frames <= 0:
         print("\n❌ No frames to encode.")
         cleanup_temp_files()
@@ -2254,7 +2273,10 @@ def cli():
         enc_args,
         temp_crop_cmd,
     )
+    phases.add("encode", time.time() - count_end_time)
     if returncode != 0:
+        # Before the failure lines: a caller reports the last one.
+        print(f"   {phases.line(time.time() - script_start_time)}")
         print("\n❌ FFmpeg frame processing failed.")
         print("Stderr:", stderr_output)
         # Last, so it is the line a caller reports. A killed ffmpeg prints
@@ -2265,6 +2287,7 @@ def cli():
     step_end_time = time.time()
     print(f"✅ Video processing complete in {step_end_time - step_start_time:.2f}s.")
 
+    mux_start_time = time.time()
     input_has_audio = has_audio_stream(input_video)
 
     if input_has_audio:
@@ -2334,6 +2357,9 @@ def cli():
 
     script_end_time = time.time()
     total_time = script_end_time - script_start_time
+    phases.add("mux", script_end_time - mux_start_time)
+    # One line a caller can parse, ahead of the summary people read.
+    print(f"   {phases.line(total_time)}")
 
     # Final summary
     print(f"\n{'─' * 50}")

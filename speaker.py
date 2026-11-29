@@ -17,9 +17,12 @@ runs on frames downscaled to <=640px wide, every `face_stride` frames, and
 only for scenes where the scene-level analysis already found >= 2 people.
 """
 import os
+import time
 import urllib.request
 
 import numpy as np
+
+import phases
 
 FACE_MODEL_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/"
                   "face_detection_yunet/face_detection_yunet_2023mar.onnx")
@@ -182,6 +185,7 @@ def face_detect_stride(fps, face_stride=2):
     return max(base, int(round(base * fps / FACE_STRIDE_FPS)))
 
 
+@phases.timed("speaker.track")
 def track_faces(video_path, start_frame, end_frame, fps, face_stride=2,
                 max_gap_sec=0.5, min_track_sec=0.6, detect=None):
     """Detect and track faces across one scene.
@@ -287,6 +291,7 @@ def score_speaking(video_path, scene, tracks, fps, log=None):
                 "install them to enable speaker scoring")
         return None
     start, end = scene["start_frame"], scene["end_frame"]
+    started = time.perf_counter()
     audio = asd.extract_audio(video_path, scene["start_seconds"], scene["end_seconds"])
     if audio is None or len(audio) < asd.AUDIO_RATE // 10:
         if log:
@@ -294,6 +299,8 @@ def score_speaking(video_path, scene, tracks, fps, log=None):
         return None
     model = asd.get_model()
     mfcc = asd.mfcc_features(audio)
+    audio_done = time.perf_counter()
+    phases.add("speaker.audio", audio_done - started)
 
     # The model reads faces at 25 fps. Only those source frames need a crop;
     # at 60 fps that is fewer than half of them.
@@ -317,6 +324,8 @@ def score_speaking(video_path, scene, tracks, fps, log=None):
             crops[track["id"]][n] = asd.crop_face(gray, track["boxes"][n])
         n += 1
     cap.release()
+    crops_done = time.perf_counter()
+    phases.add("speaker.crops", crops_done - audio_done)
 
     energy = asd.audio_energy_by_frame(audio, start, end, fps)
     silent = energy < SILENCE_RMS
@@ -329,6 +338,7 @@ def score_speaking(video_path, scene, tracks, fps, log=None):
         present = np.array([(start + i) in track["boxes"] for i in range(len(probs))])
         probs[~present] = 0.0
         scores[track["id"]] = probs
+    phases.add("speaker.score", time.perf_counter() - crops_done)
     return scores
 
 

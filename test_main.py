@@ -1,6 +1,7 @@
 import unittest
 
 import main
+import phases
 
 
 def track(start, end, x0, x1):
@@ -1102,6 +1103,62 @@ class FrameCountTests(unittest.TestCase):
             self.assertGreater(decoded, 0)
             self.assertEqual(main.packet_frame_count(cut), decoded)
             self.assertEqual(main.readable_frame_count(cut, expected=decoded), decoded)
+
+
+class PhaseTimingTests(unittest.TestCase):
+    def setUp(self):
+        phases.reset()
+
+    def tearDown(self):
+        phases.reset()
+
+    def test_line_lists_steps_in_run_order_with_their_parts(self):
+        phases.add("encode", 12.04)
+        phases.add("people.yolo", 4.2)
+        phases.add("people", 18.26)
+        phases.add("detect", 2.8)
+        phases.add("people.yolo", 1.0)
+        self.assertEqual(
+            phases.line(97.14),
+            "phase-timing: detect=2.8s people=18.3s people.yolo=5.2s "
+            "encode=12.0s total=97.1s",
+        )
+
+    def test_a_step_missing_from_the_order_prints_last(self):
+        phases.add("upload", 3.0)
+        phases.add("detect", 1.0)
+        self.assertEqual(phases.line(), "phase-timing: detect=1.0s upload=3.0s")
+
+    def test_timed_counts_a_block_and_every_call_of_a_function(self):
+        with phases.timed("plan"):
+            pass
+
+        @phases.timed("speaker.track")
+        def track():
+            return "tracks"
+
+        self.assertEqual(track(), "tracks")
+        self.assertEqual(track(), "tracks")
+        seconds = phases.seconds()
+        self.assertEqual(list(seconds), ["speaker.track", "plan"])
+        self.assertGreaterEqual(seconds["speaker.track"], 0.0)
+
+    def test_a_failing_block_is_still_counted(self):
+        with self.assertRaises(ValueError):
+            with phases.timed("encode"):
+                raise ValueError("ffmpeg")
+        self.assertIn("encode", phases.seconds())
+
+    def test_reset_starts_a_new_run(self):
+        phases.add("detect", 1.0)
+        phases.reset()
+        self.assertEqual(phases.line(), "phase-timing:")
+
+    def test_face_tracking_reports_its_time(self):
+        import speaker
+        # Too short for any track to last, so no video is opened.
+        self.assertEqual(speaker.track_faces("missing.mp4", 0, 2, 30.0), [])
+        self.assertIn("speaker.track", phases.seconds())
 
 
 class ShortSceneTests(unittest.TestCase):
