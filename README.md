@@ -299,6 +299,14 @@ Benchmarks on Apple M1 MacBook Pro (AC power):
 
 Scene detection is the dominant bottleneck (~50% of total time).
 
+Every run prints where its time went on one line, ahead of the final summary:
+
+```
+phase-timing: detect=5.2s people=25.5s people.load=1.8s people.read=4.4s people.yolo=9.5s people.faces=9.5s speaker=96.3s speaker.track=18.3s speaker.audio=1.5s speaker.crops=7.6s speaker.score=68.8s plan=0.0s count=0.4s encode=13.4s mux=1.1s total=141.9s
+```
+
+A dotted name is a part of the step before the dot: `people.yolo` is the YOLO inference inside the people pass, `speaker.score` is the speaker model inside speaker focus. The line also prints when the encode fails.
+
 ---
 
 ### Technical Details

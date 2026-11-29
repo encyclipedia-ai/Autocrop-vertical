@@ -1,6 +1,7 @@
 import unittest
 
 import main
+import phases
 
 
 def track(start, end, x0, x1):
@@ -776,6 +777,20 @@ class FfmpegCropCommandTests(unittest.TestCase):
         self.assertIn("crop@run0=w=100:h=200:x=0:y=4", graph)
         self.assertIn("crop@run1=w=80:h=160:x=18:y=0", graph)
 
+    def test_encode_graph_converts_frames_to_packed_rgb(self):
+        import tempfile
+        steady = [(10, 0, 100, 200)] * 2
+        zoom = [(10, 0, 100, 200), (10, 0, 80, 160)]
+        with tempfile.TemporaryDirectory() as directory:
+            graphs = [
+                main.build_encode_graph(regions, 30, 1920, 1080, 608, 1080, directory)
+                for regions in (steady, zoom)
+            ]
+        for graph in graphs:
+            self.assertTrue(graph.startswith("[0:v]format=rgb24,"))
+            # Planar RGB is swscale's slow path for a full 1080p frame.
+            self.assertNotIn("gbrp", graph)
+
     def test_ffmpeg_applies_a_different_crop_on_each_frame(self):
         import os
         import shutil
@@ -1002,6 +1017,147 @@ class ChildExitTests(unittest.TestCase):
         self.assertIn("SIGKILL", main.describe_exit("ffmpeg", -9))
         self.assertIn("out of memory", main.describe_exit("ffmpeg", -9))
         self.assertNotIn("out of memory", main.describe_exit("ffmpeg", -15))
+
+
+class FrameCountTests(unittest.TestCase):
+    def test_matching_packet_headers_skip_the_decode(self):
+        from unittest import mock
+        with mock.patch.object(main, "packet_frame_count", return_value=1981), \
+                mock.patch.object(main, "decoded_frame_count") as decode:
+            self.assertEqual(main.readable_frame_count("clip.mp4", expected=1981), 1981)
+        decode.assert_not_called()
+
+    def test_a_disagreement_is_settled_by_decoding(self):
+        import contextlib
+        import io
+        from unittest import mock
+        # An open GOP cut mid-stream: two leading packets the decoder drops.
+        with mock.patch.object(main, "packet_frame_count", return_value=109), \
+                mock.patch.object(main, "decoded_frame_count", return_value=107) as decode, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main.readable_frame_count("clip.mkv", expected=107), 107)
+        decode.assert_called_once_with("clip.mkv")
+        self.assertIn("109 packets, 107 frames", out.getvalue())
+
+    def test_no_expected_count_decodes_as_before(self):
+        from unittest import mock
+        with mock.patch.object(main, "packet_frame_count") as packets, \
+                mock.patch.object(main, "decoded_frame_count", return_value=240):
+            self.assertEqual(main.readable_frame_count("clip.mp4"), 240)
+        packets.assert_not_called()
+
+    def test_discarded_packets_are_left_out(self):
+        from unittest import mock
+
+        class Probe:
+            returncode = 0
+            stdout = "KD_\n_D_\nK__\n___\n___,\n"
+
+        with mock.patch.object(main.subprocess, "run", return_value=Probe()):
+            self.assertEqual(main.packet_frame_count("clip.mp4"), 3)
+
+    def test_an_unreadable_file_has_no_packets(self):
+        from unittest import mock
+
+        class Probe:
+            returncode = 1
+            stdout = ""
+
+        with mock.patch.object(main.subprocess, "run", return_value=Probe()):
+            self.assertEqual(main.packet_frame_count("missing.mp4"), 0)
+
+    def test_packet_headers_match_the_decode_on_a_mid_gop_cut(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "source.mp4")
+            cut = os.path.join(directory, "cut.mp4")
+            built = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-f", "lavfi",
+                    "-i", "testsrc2=size=64x64:rate=30:duration=4",
+                    "-c:v", "libx264", "-bf", "3", "-g", "45",
+                    "-pix_fmt", "yuv420p", source,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr.decode()[-500:])
+            # The way a caller cuts a clip out of a longer file: stream copy
+            # from the keyframe before 2.2 s.
+            copied = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", "2.2", "-i", source, "-t", "1.5",
+                    "-c", "copy", "-avoid_negative_ts", "make_zero",
+                    "-movflags", "+faststart", cut,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(copied.returncode, 0, copied.stderr.decode()[-500:])
+            decoded = main.decoded_frame_count(cut)
+            self.assertGreater(decoded, 0)
+            self.assertEqual(main.packet_frame_count(cut), decoded)
+            self.assertEqual(main.readable_frame_count(cut, expected=decoded), decoded)
+
+
+class PhaseTimingTests(unittest.TestCase):
+    def setUp(self):
+        phases.reset()
+
+    def tearDown(self):
+        phases.reset()
+
+    def test_line_lists_steps_in_run_order_with_their_parts(self):
+        phases.add("encode", 12.04)
+        phases.add("people.yolo", 4.2)
+        phases.add("people", 18.26)
+        phases.add("detect", 2.8)
+        phases.add("people.yolo", 1.0)
+        self.assertEqual(
+            phases.line(97.14),
+            "phase-timing: detect=2.8s people=18.3s people.yolo=5.2s "
+            "encode=12.0s total=97.1s",
+        )
+
+    def test_a_step_missing_from_the_order_prints_last(self):
+        phases.add("upload", 3.0)
+        phases.add("detect", 1.0)
+        self.assertEqual(phases.line(), "phase-timing: detect=1.0s upload=3.0s")
+
+    def test_timed_counts_a_block_and_every_call_of_a_function(self):
+        with phases.timed("plan"):
+            pass
+
+        @phases.timed("speaker.track")
+        def track():
+            return "tracks"
+
+        self.assertEqual(track(), "tracks")
+        self.assertEqual(track(), "tracks")
+        seconds = phases.seconds()
+        self.assertEqual(list(seconds), ["speaker.track", "plan"])
+        self.assertGreaterEqual(seconds["speaker.track"], 0.0)
+
+    def test_a_failing_block_is_still_counted(self):
+        with self.assertRaises(ValueError):
+            with phases.timed("encode"):
+                raise ValueError("ffmpeg")
+        self.assertIn("encode", phases.seconds())
+
+    def test_reset_starts_a_new_run(self):
+        phases.add("detect", 1.0)
+        phases.reset()
+        self.assertEqual(phases.line(), "phase-timing:")
+
+    def test_face_tracking_reports_its_time(self):
+        import speaker
+        # Too short for any track to last, so no video is opened.
+        self.assertEqual(speaker.track_faces("missing.mp4", 0, 2, 30.0), [])
+        self.assertIn("speaker.track", phases.seconds())
 
 
 class ShortSceneTests(unittest.TestCase):

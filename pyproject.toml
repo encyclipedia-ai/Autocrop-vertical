@@ -36,4 +36,4 @@ autocrop = "main:cli"
 
 [tool.setuptools]
 # main.py lives at the repo root; treat it as a single top-level module.
-py-modules = ["main", "speaker", "asd"]
+py-modules = ["main", "speaker", "asd", "phases"]
