@@ -776,6 +776,21 @@ class FfmpegCropCommandTests(unittest.TestCase):
         self.assertIn("crop@run0=w=100:h=200:x=0:y=4", graph)
         self.assertIn("crop@run1=w=80:h=160:x=18:y=0", graph)
 
+    def test_encode_graph_converts_frames_to_packed_rgb(self):
+        import tempfile
+        steady = [(10, 0, 100, 200)] * 2
+        zoom = [(10, 0, 100, 200), (10, 0, 80, 160)]
+        with tempfile.TemporaryDirectory() as directory:
+            graphs = [
+                main.build_encode_graph(regions, 30, 1920, 1080, 608, 1080, directory)
+                for regions in (steady, zoom)
+            ]
+        for graph in graphs:
+            self.assertTrue(graph.startswith("[0:v]format=rgb24,"))
+            # The planar conversion of a full 1080p frame costs more than
+            # the crop, the scale and the x264 encode put together.
+            self.assertNotIn("gbrp", graph)
+
     def test_ffmpeg_applies_a_different_crop_on_each_frame(self):
         import os
         import shutil
