@@ -29,6 +29,7 @@ FACE_MODEL_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/"
 FACE_MODEL_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
 FACE_MODEL_ENV = "AUTOCROP_FACE_MODEL"
 DETECT_MAX_WIDTH = 640
+ASPECT_RATIO = 9 / 16  # same 9:16 crop the planner uses for TRACK
 
 _face_detector = None
 _face_detector_size = None
@@ -509,6 +510,43 @@ def split_scene_by_speaker(scene, segments, tracks, frame_height,
 SINGLE_FACE_SPEAKING_MIN = 0.5   # share of on-screen frames a lone face must be talking
 
 
+
+def crop_x_range(target_box, frame_width, frame_height):
+    """Horizontal span of the 9:16 TRACK crop that would frame `target_box`."""
+    crop_w = min(frame_width, int(round(frame_height * ASPECT_RATIO)))
+    if crop_w >= frame_width:
+        return 0, frame_width
+    if target_box is None:
+        x0 = max(0, (frame_width - crop_w) // 2)
+        return x0, x0 + crop_w
+    cx = (target_box[0] + target_box[2]) / 2.0
+    x0 = int(round(cx - crop_w / 2.0))
+    x0 = max(0, min(frame_width - crop_w, x0))
+    return x0, x0 + crop_w
+
+
+def faces_share_one_crop(tracks, target_box, frame_width, frame_height,
+                         start_frame, end_frame):
+    """True when every face's median center fits in the current TRACK crop.
+
+    Scoring speakers only moves the frame when faces sit in different crops.
+    Job e1db scored 191 multi-face scenes and 187 kept a single segment.
+    LETTERBOX / no target always returns False: scoring may promote a talker
+    out of letterbox onto a face, and that is a real framing change.
+    """
+    if not tracks or len(tracks) < 2:
+        return True
+    if target_box is None or not frame_width or not frame_height:
+        return False
+    x0, x1 = crop_x_range(target_box, frame_width, frame_height)
+    for track in tracks:
+        box = median_box(track, start_frame, end_frame)
+        cx = (box[0] + box[2]) / 2.0
+        if cx < x0 or cx > x1:
+            return False
+    return True
+
+
 def _speaking_fraction(scores, track, start_frame, on_threshold=0.5):
     """Share of frames where the track is on screen and scored as speaking."""
     probs = np.asarray(scores.get(track["id"], []), dtype=float)
@@ -570,7 +608,8 @@ def cover_scene(subs, scene):
 def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
                         decide_strategy, min_dwell_sec=1.2, face_stride=2,
                         overlap="loudest", zoom_faces=True, log=print,
-                        focus_start_frame=None, focus_end_frame=None):
+                        focus_start_frame=None, focus_end_frame=None,
+                        face_paths=True, frame_width=None):
     """Run tracking + scoring on multi-person scenes and split them by speaker.
 
     Returns (new_scenes_analysis, debug) where debug maps original scene
@@ -580,6 +619,13 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
     and scored. Scenes that miss the range keep their scene-level framing.
     Scenes that overlap it are analysed on the overlap, then stretched back
     so the frames outside hold the nearest crop.
+
+    `face_paths` is True when the follow camera needs per-frame boxes. Smart
+    crop turns follow off and only needs a focus face for zoom, so a single
+    person skips the YuNet pass when YOLO already found a face.
+
+    `frame_width` lets multi-face scenes skip Light-ASD when every face
+    already sits inside the current 9:16 crop — scoring cannot move framing.
     """
     out, debug = [], {}
     if focus_start_frame is not None or focus_end_frame is not None:
@@ -598,17 +644,30 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
         people = len(scene.get("analysis") or [])
         if people < 2:
             if people == 1 and scene.get("strategy") == "TRACK":
-                # One person: no speaker question. The per-frame face is what
-                # the camera follows; the median sizes face zoom when enabled.
-                tracks = track_faces(video_path, scene["start_frame"], scene["end_frame"],
-                                     fps, face_stride=face_stride)
-                if len(tracks) == 1:
-                    scene["face_boxes"] = _face_path(
-                        tracks[0], scene["start_frame"], scene["end_frame"])
+                # One person: no speaker question. Follow needs a per-frame
+                # path; zoom only needs one face box. When follow is off and
+                # YOLO already found a face, skip the second detector pass.
+                yolo_face = (scene.get("analysis") or [{}])[0].get("face_box")
+                if face_paths or (zoom_faces and yolo_face is None):
+                    tracks = track_faces(
+                        video_path, scene["start_frame"], scene["end_frame"],
+                        fps, face_stride=face_stride)
+                    if len(tracks) == 1:
+                        if face_paths:
+                            scene["face_boxes"] = _face_path(
+                                tracks[0], scene["start_frame"], scene["end_frame"])
+                        scene["speaking_frames"] = None
+                        if zoom_faces:
+                            scene["focus_face"] = median_box(
+                                tracks[0], scene["start_frame"], scene["end_frame"])
+                elif zoom_faces and yolo_face is not None:
                     scene["speaking_frames"] = None
-                    if zoom_faces:
-                        scene["focus_face"] = median_box(
-                            tracks[0], scene["start_frame"], scene["end_frame"])
+                    scene["focus_face"] = list(yolo_face)
+                    scene["speaker"] = {
+                        "kind": "unsplit", "reason": "yolo-face",
+                    }
+                    log(f"   speaker-focus: scene {idx + 1} has one person; "
+                        f"using the YOLO face for zoom (no face track)")
             cover_scene([scene], full)
             out.append(scene)
             continue
@@ -659,6 +718,26 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
         if len(tracks) < tracked:
             log(f"   speaker-focus: scene {idx + 1} scoring {len(tracks)} of "
                 f"{tracked} face tracks, the ones on screen longest")
+        if frame_width and faces_share_one_crop(
+                tracks, scene.get("target_box"), frame_width, frame_height,
+                scene["start_frame"], scene["end_frame"]):
+            longest = max(tracks, key=lambda track: len(track.get("boxes") or {}))
+            if face_paths:
+                scene["face_boxes"] = _face_path(
+                    longest, scene["start_frame"], scene["end_frame"])
+            if zoom_faces:
+                scene["focus_face"] = median_box(
+                    longest, scene["start_frame"], scene["end_frame"])
+            scene["speaker"] = {
+                "kind": "unsplit", "reason": "same-crop", "tracks": len(tracks),
+            }
+            log(f"   speaker-focus: scene {idx + 1} has {len(tracks)} faces in "
+                f"one crop; skipping speaker score")
+            cover_scene([scene], full)
+            out.append(scene)
+            debug[idx] = {"tracks": tracks, "scores": None, "segments": None,
+                          "start_frame": span[0]}
+            continue
         scores = score_speaking(video_path, scene, tracks, fps, log=log)
         if not scores:
             log(f"   speaker-focus: scene {idx + 1} tracked {len(tracks)} faces "

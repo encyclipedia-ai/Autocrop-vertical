@@ -71,17 +71,46 @@ def _iou(box_a, box_b):
     return inter / union if union > 0 else 0.0
 
 
+def _face_for_person(person_box, faces):
+    """Best YuNet face for a YOLO person, or None.
+
+    Prefers a face whose centre sits inside the body box, then the highest
+    IoU. Haar-on-ROI used to cost ~400 ms/frame; YuNet is ~40 ms for the
+    whole frame and is already warm for speaker focus.
+    """
+    if not faces:
+        return None
+    px1, py1, px2, py2 = person_box
+    best, best_rank = None, None
+    for face in faces:
+        fx1, fy1, fx2, fy2 = face
+        cx, cy = (fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0
+        inside = 0.0 if (px1 <= cx <= px2 and py1 <= cy <= py2) else 1.0
+        rank = (inside, -_iou(person_box, face))
+        if best_rank is None or rank < best_rank:
+            best, best_rank = face, rank
+    if best is None:
+        return None
+    # Reject a face that barely overlaps the body (wrong person in a crowd).
+    if _iou(person_box, best) < 0.02 and best_rank[0] != 0.0:
+        return None
+    return list(best)
+
+
 def _detect_people_in_frame(frame):
-    """Run YOLO + face cascade; return (people, interactive_object_boxes).
+    """Run YOLO + YuNet; return (people, interactive_object_boxes).
 
     People entries are `{person_box, face_box}`. Interactive objects are COCO
     tv / laptop / cell-phone boxes used later to frame the talker with the
-    prop they are reacting to.
+    prop they are reacting to. Faces come from one YuNet pass on the frame
+    (the same detector speaker focus uses), matched onto each person box.
     """
-    import cv2
+    import speaker
     model = get_yolo_model()
     with phases.timed("people.yolo"):
         results = model([frame], verbose=False)
+    with phases.timed("people.faces"):
+        faces = speaker.detect_faces(frame)
     detected = []
     objects = []
     for result in results:
@@ -94,15 +123,10 @@ def _detect_people_in_frame(frame):
             if cls_id != 0:
                 continue
             person_box = [x1, y1, x2, y2]
-            with phases.timed("people.faces"):
-                person_roi_gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-                faces = get_face_cascade().detectMultiScale(
-                    person_roi_gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
-            face_box = None
-            if len(faces) > 0:
-                fx, fy, fw, fh = faces[0]
-                face_box = [x1 + fx, y1 + fy, x1 + fx + fw, y1 + fy + fh]
-            detected.append({'person_box': person_box, 'face_box': face_box})
+            detected.append({
+                'person_box': person_box,
+                'face_box': _face_for_person(person_box, faces),
+            })
     return detected, objects
 
 
@@ -1871,10 +1895,10 @@ def cli():
     parser.add_argument('--min-scene-len', type=int, default=15,
                         help="Minimum scene length in frames (default 15). Lower this to "
                              "catch very fast cuts (montages, action edits).")
-    parser.add_argument('--analysis-samples', type=int, default=3,
+    parser.add_argument('--analysis-samples', type=int, default=2,
                         help="Number of frames to sample per scene for person detection "
-                             "(default 3). Higher = more reliable people detection at the "
-                             "cost of more YOLO inference. 1 = legacy middle-frame-only.")
+                             "(default 2). Higher = more reliable people detection at the "
+                             "cost of more YOLO inference. 1 = middle-frame-only.")
     parser.add_argument('--motion-threshold', type=float, default=0.5,
                         help="In multi-person scenes, focus on the most active subject "
                              "if their motion score (body-widths travelled across sampled "
@@ -2075,19 +2099,41 @@ def cli():
     
     OUTPUT_WIDTH, OUTPUT_HEIGHT = compute_output_size(original_height)
 
+    # Focus bounds are known before people detection. Scenes that miss the
+    # play range never feed speaker focus, so YOLO on them only frames the
+    # handles — a center crop is enough and skips ~1/3 of the people pass.
+    focus_start_frame, focus_end_frame = focus_frame_bounds(
+        args.focus_start, args.focus_end, fps)
+    import speaker as speaker_mod
     scenes_analysis = []
+    skipped_outside = 0
     for i, (start_time, end_time) in enumerate(tqdm(scenes, desc="Analyzing Scenes")):
-        analysis, object_boxes = analyze_scene_content(
-            input_video, start_time, end_time, samples=args.analysis_samples)
-        if args.object_compose != 'auto':
-            object_boxes = []
-        strategy, target_box = decide_cropping_strategy(
-            analysis, original_height, motion_threshold=args.motion_threshold,
-            crop_mode=args.crop_mode, frame_width=original_width,
-            group_framing=args.group_framing, object_boxes=object_boxes)
+        start_frame = start_time.get_frames()
+        end_frame = end_time.get_frames()
+        outside_focus = (
+            speaker_mod.focus_span(
+                {"start_frame": start_frame, "end_frame": end_frame},
+                focus_start_frame, focus_end_frame) is None
+        )
+        if outside_focus:
+            skipped_outside += 1
+            if args.crop_mode == 'wide':
+                strategy, target_box = 'LETTERBOX', None
+            else:
+                strategy, target_box = center_crop_box(original_width, original_height)
+            analysis, object_boxes = [], []
+        else:
+            analysis, object_boxes = analyze_scene_content(
+                input_video, start_time, end_time, samples=args.analysis_samples)
+            if args.object_compose != 'auto':
+                object_boxes = []
+            strategy, target_box = decide_cropping_strategy(
+                analysis, original_height, motion_threshold=args.motion_threshold,
+                crop_mode=args.crop_mode, frame_width=original_width,
+                group_framing=args.group_framing, object_boxes=object_boxes)
         scenes_analysis.append({
-            'start_frame': start_time.get_frames(),
-            'end_frame': end_time.get_frames(),
+            'start_frame': start_frame,
+            'end_frame': end_frame,
             'start_seconds': start_time.get_seconds(),
             'end_seconds': end_time.get_seconds(),
             'analysis': analysis,
@@ -2095,6 +2141,9 @@ def cli():
             'strategy': strategy,
             'target_box': target_box
         })
+    if skipped_outside:
+        print(f"   people: skipped YOLO on {skipped_outside} scene(s) outside "
+              f"the focus range (center crop for handles)")
     people_end_time = time.time()
     phases.add("people", people_end_time - step_start_time)
     speaker_debug = {}
@@ -2102,23 +2151,22 @@ def cli():
     speaker_focus_enabled = (
         args.speaker_focus == 'auto' and args.crop_mode in ('auto', 'subject'))
     if speaker_focus_enabled:
-        import speaker
         def decide(analysis, height, object_boxes=None):
             return decide_cropping_strategy(
                 analysis, height, motion_threshold=args.motion_threshold,
                 crop_mode=args.crop_mode, frame_width=original_width,
                 group_framing=args.group_framing,
                 object_boxes=object_boxes or [])
-        focus_start_frame, focus_end_frame = focus_frame_bounds(
-            args.focus_start, args.focus_end, fps)
-        scenes_analysis, speaker_debug = speaker.apply_speaker_focus(
+        scenes_analysis, speaker_debug = speaker_mod.apply_speaker_focus(
             input_video, scenes_analysis, fps, original_height, decide,
             min_dwell_sec=args.speaker_min_dwell,
             face_stride=args.speaker_face_stride,
             overlap=args.speaker_overlap,
             zoom_faces=args.face_zoom > 0,
             focus_start_frame=focus_start_frame,
-            focus_end_frame=focus_end_frame)
+            focus_end_frame=focus_end_frame,
+            face_paths=args.follow_camera == 'auto',
+            frame_width=original_width)
     speaker_end_time = time.time()
     phases.add("speaker", speaker_end_time - people_end_time)
     face_zoom_count = plan_face_zoom(
