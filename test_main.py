@@ -788,8 +788,7 @@ class FfmpegCropCommandTests(unittest.TestCase):
             ]
         for graph in graphs:
             self.assertTrue(graph.startswith("[0:v]format=rgb24,"))
-            # The planar conversion of a full 1080p frame costs more than
-            # the crop, the scale and the x264 encode put together.
+            # Planar RGB is swscale's slow path for a full 1080p frame.
             self.assertNotIn("gbrp", graph)
 
     def test_ffmpeg_applies_a_different_crop_on_each_frame(self):
