@@ -1019,6 +1019,20 @@ class ChildExitTests(unittest.TestCase):
         self.assertNotIn("out of memory", main.describe_exit("ffmpeg", -15))
 
 
+
+class FaceMatchTests(unittest.TestCase):
+    def test_yunet_face_inside_the_body_wins(self):
+        person = [100, 100, 300, 500]
+        inside = [180, 140, 240, 220]
+        other = [400, 140, 460, 220]
+        self.assertEqual(main._face_for_person(person, [other, inside]), inside)
+
+    def test_no_face_near_the_body_is_dropped(self):
+        person = [100, 100, 300, 500]
+        far = [800, 140, 860, 220]
+        self.assertIsNone(main._face_for_person(person, [far]))
+
+
 class FrameCountTests(unittest.TestCase):
     def test_matching_packet_headers_skip_the_decode(self):
         from unittest import mock

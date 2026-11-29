@@ -387,6 +387,89 @@ class SceneSplitting(unittest.TestCase):
         self.assertEqual(out[0]["focus_face"], [300, 160, 360, 220])
         self.assertEqual(debug, {})
 
+
+    def test_faces_in_one_crop_skip_speaker_score(self):
+        scene = self.scene()
+        scene["strategy"], scene["target_box"] = "TRACK", [200, 0, 605, 720]
+        # Both faces sit inside a left-side 9:16 crop on a 1280-wide frame.
+        tracks = [
+            {"id": 0, "first": 0, "last": 239,
+             "boxes": {n: [300, 160, 360, 220] for n in range(240)}},
+            {"id": 1, "first": 0, "last": 239,
+             "boxes": {n: [400, 160, 460, 220] for n in range(240)}},
+        ]
+        scored = []
+        original = (speaker.track_faces, speaker.score_speaking)
+        speaker.track_faces = lambda *a, **k: tracks
+        speaker.score_speaking = lambda *a, **k: scored.append("ran") or None
+        logs = []
+        try:
+            out, debug = speaker.apply_speaker_focus(
+                "unused.mp4", [scene], FPS, 720,
+                lambda a, h: ("TRACK", [200, 0, 605, 720]),
+                log=logs.append, frame_width=1280, face_paths=False,
+                zoom_faces=True)
+        finally:
+            speaker.track_faces, speaker.score_speaking = original
+        self.assertEqual(scored, [])
+        self.assertEqual(out[0]["speaker"]["reason"], "same-crop")
+        self.assertEqual(out[0]["focus_face"], [300, 160, 360, 220])  # longer-equal: id 0
+        self.assertNotIn("face_boxes", out[0])
+        self.assertTrue(any("one crop" in line for line in logs))
+        self.assertIsNone(debug[0]["scores"])
+
+    def test_faces_in_different_crops_still_score(self):
+        scene = self.scene()
+        scored = []
+        original = (speaker.track_faces, speaker.score_speaking)
+        speaker.track_faces = lambda *a, **k: self.tracks()
+        speaker.score_speaking = lambda *a, **k: scored.append("ran") or scores(
+            240, t0=[(0, 120)], t1=[(120, 240)])
+        try:
+            out, _ = speaker.apply_speaker_focus(
+                "unused.mp4", [scene], FPS, 720,
+                lambda a, h: autocrop.decide_cropping_strategy(a, h),
+                min_dwell_sec=1.0, log=lambda *_: None, frame_width=1280)
+        finally:
+            speaker.track_faces, speaker.score_speaking = original
+        self.assertEqual(scored, ["ran"])
+        self.assertEqual([s["speaker"]["track_id"] for s in out], [0, 1])
+
+    def test_single_person_uses_yolo_face_when_follow_is_off(self):
+        scene = self.scene()
+        scene["analysis"] = [{
+            "person_box": [220, 100, 420, 700],
+            "face_box": [300, 160, 360, 220],
+            "motion": 0.0,
+        }]
+        scene["strategy"] = "TRACK"
+        scene["target_box"] = [220, 100, 420, 700]
+        calls = []
+        original = speaker.track_faces
+        speaker.track_faces = lambda *a, **k: calls.append(True) or []
+        try:
+            out, _ = speaker.apply_speaker_focus(
+                "unused.mp4", [scene], FPS, 720, lambda a, h: ("TRACK", None),
+                log=lambda *_: None, face_paths=False, zoom_faces=True)
+        finally:
+            speaker.track_faces = original
+        self.assertEqual(calls, [])
+        self.assertEqual(out[0]["focus_face"], [300, 160, 360, 220])
+        self.assertEqual(out[0]["speaker"]["reason"], "yolo-face")
+        self.assertNotIn("face_boxes", out[0])
+
+    def test_faces_share_one_crop_helper(self):
+        left = {"id": 0, "boxes": {0: [300, 160, 360, 220]}}
+        right = {"id": 1, "boxes": {0: [930, 160, 990, 220]}}
+        near = {"id": 2, "boxes": {0: [400, 160, 460, 220]}}
+        self.assertTrue(speaker.faces_share_one_crop(
+            [left, near], [200, 0, 605, 720], 1280, 720, 0, 1))
+        self.assertFalse(speaker.faces_share_one_crop(
+            [left, right], None, 1280, 720, 0, 1))
+        self.assertFalse(speaker.faces_share_one_crop(
+            [left, near], None, 1280, 720, 0, 1))
+
+
     def test_a_scene_outside_the_focus_range_is_not_tracked(self):
         early = self.scene()
         early["end_frame"] = 60

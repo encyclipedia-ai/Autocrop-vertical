@@ -307,6 +307,8 @@ phase-timing: detect=5.2s people=25.5s people.load=1.8s people.read=4.4s people.
 
 A dotted name is a part of the step before the dot: `people.yolo` is the YOLO inference inside the people pass, `speaker.score` is the speaker model inside speaker focus. The line also prints when the encode fails.
 
+People detection samples two frames per scene by default. Scenes outside `--focus-start`/`--focus-end` skip YOLO and get a center crop for the handles. Faces come from YuNet (same model as speaker focus) instead of a Haar cascade. Speaker scoring is skipped when every face already sits inside the current TRACK crop — on job e1db that was the usual outcome after a full Light-ASD pass.
+
 ---
 
 ### Technical Details
