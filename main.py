@@ -1430,12 +1430,51 @@ def describe_exit(program, returncode):
     return f"{program} exited with code {returncode}"
 
 
-def readable_frame_count(video_path):
+def packet_frame_count(video_path):
+    """Video frames ffmpeg will decode, read from the packet headers.
+
+    Nothing is decoded, so this answers in a fraction of a second. Packets
+    an edit list marks as discard are left out: the decoder drops them.
+    Returns 0 when the packets cannot be listed.
+    """
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=flags", "-of", "csv=p=0", video_path,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        return 0
+    return sum(1 for flags in probe.stdout.split() if "D" not in flags)
+
+
+def readable_frame_count(video_path, expected=None):
     """How many frames ffmpeg will decode.
 
     The container header count can disagree with the frames the encoder
     actually emits. The crop script has one command per decoded frame.
+
+    `expected` is a count another pass already read off the decoder, such as
+    the last frame of the scene list. When the packet headers give the same
+    number, that is the answer. Decoding a 35 s 1080p60 clip only to count
+    it took 5 to 9 s. The two differ when the decoder drops frames the
+    headers still list (the leading frames of an open GOP cut mid-stream),
+    and then the file is decoded and counted.
     """
+    if expected:
+        packets = packet_frame_count(video_path)
+        if packets == int(expected):
+            return packets
+        print(f"   Frame count: {packets} packets, {int(expected)} frames in the "
+              f"scene pass; decoding to count")
+    return decoded_frame_count(video_path)
+
+
+def decoded_frame_count(video_path):
+    """Frames in the video stream, counted by decoding all of it."""
     probe = subprocess.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -2191,7 +2230,10 @@ def cli():
     print("\n✂️ Step 4: Processing video frames...")
     step_start_time = time.time()
 
-    total_frames = readable_frame_count(input_video)
+    # The scene pass read every frame through the decoder. Its last frame
+    # number confirms the packet count, so the file is not decoded again.
+    total_frames = readable_frame_count(
+        input_video, expected=scenes[-1][1].get_frames())
     if total_frames <= 0:
         print("\n❌ No frames to encode.")
         cleanup_temp_files()

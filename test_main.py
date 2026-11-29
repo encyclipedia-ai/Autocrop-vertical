@@ -1019,6 +1019,91 @@ class ChildExitTests(unittest.TestCase):
         self.assertNotIn("out of memory", main.describe_exit("ffmpeg", -15))
 
 
+class FrameCountTests(unittest.TestCase):
+    def test_matching_packet_headers_skip_the_decode(self):
+        from unittest import mock
+        with mock.patch.object(main, "packet_frame_count", return_value=1981), \
+                mock.patch.object(main, "decoded_frame_count") as decode:
+            self.assertEqual(main.readable_frame_count("clip.mp4", expected=1981), 1981)
+        decode.assert_not_called()
+
+    def test_a_disagreement_is_settled_by_decoding(self):
+        import contextlib
+        import io
+        from unittest import mock
+        # An open GOP cut mid-stream: two leading packets the decoder drops.
+        with mock.patch.object(main, "packet_frame_count", return_value=109), \
+                mock.patch.object(main, "decoded_frame_count", return_value=107) as decode, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main.readable_frame_count("clip.mkv", expected=107), 107)
+        decode.assert_called_once_with("clip.mkv")
+        self.assertIn("109 packets, 107 frames", out.getvalue())
+
+    def test_no_expected_count_decodes_as_before(self):
+        from unittest import mock
+        with mock.patch.object(main, "packet_frame_count") as packets, \
+                mock.patch.object(main, "decoded_frame_count", return_value=240):
+            self.assertEqual(main.readable_frame_count("clip.mp4"), 240)
+        packets.assert_not_called()
+
+    def test_discarded_packets_are_left_out(self):
+        from unittest import mock
+
+        class Probe:
+            returncode = 0
+            stdout = "KD_\n_D_\nK__\n___\n___,\n"
+
+        with mock.patch.object(main.subprocess, "run", return_value=Probe()):
+            self.assertEqual(main.packet_frame_count("clip.mp4"), 3)
+
+    def test_an_unreadable_file_has_no_packets(self):
+        from unittest import mock
+
+        class Probe:
+            returncode = 1
+            stdout = ""
+
+        with mock.patch.object(main.subprocess, "run", return_value=Probe()):
+            self.assertEqual(main.packet_frame_count("missing.mp4"), 0)
+
+    def test_packet_headers_match_the_decode_on_a_mid_gop_cut(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "source.mp4")
+            cut = os.path.join(directory, "cut.mp4")
+            built = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-f", "lavfi",
+                    "-i", "testsrc2=size=64x64:rate=30:duration=4",
+                    "-c:v", "libx264", "-bf", "3", "-g", "45",
+                    "-pix_fmt", "yuv420p", source,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr.decode()[-500:])
+            # The way a caller cuts a clip out of a longer file: stream copy
+            # from the keyframe before 2.2 s.
+            copied = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", "2.2", "-i", source, "-t", "1.5",
+                    "-c", "copy", "-avoid_negative_ts", "make_zero",
+                    "-movflags", "+faststart", cut,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(copied.returncode, 0, copied.stderr.decode()[-500:])
+            decoded = main.decoded_frame_count(cut)
+            self.assertGreater(decoded, 0)
+            self.assertEqual(main.packet_frame_count(cut), decoded)
+            self.assertEqual(main.readable_frame_count(cut, expected=decoded), decoded)
+
+
 class ShortSceneTests(unittest.TestCase):
     def span(self, start, end):
         class Mark:
