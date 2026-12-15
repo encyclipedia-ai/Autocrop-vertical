@@ -388,7 +388,7 @@ class SceneSplitting(unittest.TestCase):
         self.assertEqual(debug, {})
 
 
-    def test_faces_in_one_crop_skip_speaker_score(self):
+    def test_faces_in_one_crop_still_score_active_speaker(self):
         scene = self.scene()
         scene["strategy"], scene["target_box"] = "TRACK", [200, 0, 605, 720]
         # Both faces sit inside a left-side 9:16 crop on a 1280-wide frame.
@@ -401,7 +401,9 @@ class SceneSplitting(unittest.TestCase):
         scored = []
         original = (speaker.track_faces, speaker.score_speaking)
         speaker.track_faces = lambda *a, **k: tracks
-        speaker.score_speaking = lambda *a, **k: scored.append("ran") or None
+        # Track 1 talks; same-crop used to lock onto the longest/first face.
+        speaker.score_speaking = lambda *a, **k: scored.append("ran") or scores(
+            240, t0=[(0, 40)], t1=[(40, 240)])
         logs = []
         try:
             out, debug = speaker.apply_speaker_focus(
@@ -411,12 +413,24 @@ class SceneSplitting(unittest.TestCase):
                 zoom_faces=True)
         finally:
             speaker.track_faces, speaker.score_speaking = original
-        self.assertEqual(scored, [])
-        self.assertEqual(out[0]["speaker"]["reason"], "same-crop")
-        self.assertEqual(out[0]["focus_face"], [300, 160, 360, 220])  # longer-equal: id 0
+        self.assertEqual(scored, ["ran"])
+        self.assertEqual(out[0]["speaker"]["reason"], "same-crop-scored")
+        self.assertEqual(out[0]["speaker"]["track_id"], 1)
+        self.assertEqual(out[0]["focus_face"], [400, 160, 460, 220])
+        self.assertEqual(out[0]["target_box"], [400, 160, 460, 220])
         self.assertNotIn("face_boxes", out[0])
         self.assertTrue(any("one crop" in line for line in logs))
-        self.assertIsNone(debug[0]["scores"])
+        self.assertIsNotNone(debug[0]["scores"])
+
+    def test_tracks_worth_scoring_demotes_faces_on_screens(self):
+        live = {"id": 0, "boxes": {n: [100, 100, 140, 150] for n in range(10)}}
+        # Longer-lived face painted on a laptop — must not crowd out the webcam.
+        screen = {"id": 1, "boxes": {n: [500, 200, 580, 280] for n in range(40)}}
+        laptop = [[480, 180, 700, 400]]
+        kept = speaker.tracks_worth_scoring(
+            [screen, live], limit=1, object_boxes=laptop,
+            start_frame=0, end_frame=40)
+        self.assertEqual([track["id"] for track in kept], [0])
 
     def test_faces_in_different_crops_still_score(self):
         scene = self.scene()

@@ -34,6 +34,14 @@ COCO_INTERACTIVE_OBJECTS = {
 # How far (as a fraction of frame width) an object may sit from the subject
 # and still be composed into the same crop.
 OBJECT_COMPOSE_MAX_GAP_FRAC = 0.45
+# Keep the talker's face center at least this fraction of crop width away
+# from either vertical edge after object-compose. Astra framing reviews on
+# podcast/desk-cam shorts flagged cut-off faces when face+screen unions
+# parked the webcam on the crop edge.
+FACE_SAFE_MARGIN_FRAC = 0.12
+# A face whose area mostly overlaps a YOLO tv/laptop/phone is treated as
+# on-screen content (Reddit/browser thumbnails), not a live speaker.
+SCREEN_FACE_OVERLAP_FRAC = 0.55
 
 # Lazy-loaded models — initialized on first use so that importing the module
 # or running --help doesn't trigger heavyweight model loading.
@@ -352,6 +360,40 @@ def get_enclosing_box(boxes):
     max_y = max(box[3] for box in boxes)
     return [min_x, min_y, max_x, max_y]
 
+
+def box_area(box):
+    if not box:
+        return 0.0
+    return max(0.0, float(box[2] - box[0])) * max(0.0, float(box[3] - box[1]))
+
+
+def box_intersection_area(a, b):
+    if not a or not b:
+        return 0.0
+    x0 = max(float(a[0]), float(b[0]))
+    y0 = max(float(a[1]), float(b[1]))
+    x1 = min(float(a[2]), float(b[2]))
+    y1 = min(float(a[3]), float(b[3]))
+    return max(0.0, x1 - x0) * max(0.0, y1 - y0)
+
+
+def face_mostly_inside_object(face_box, object_boxes,
+                              overlap_frac=SCREEN_FACE_OVERLAP_FRAC):
+    """True when most of `face_box` sits inside a tv/laptop/phone detection.
+
+    Podcast screen-shares put faces on Reddit/browser thumbnails; those are
+    not live speakers and should not win densest-track or speaker scoring.
+    """
+    face = box_area(face_box)
+    if face <= 0 or not object_boxes:
+        return False
+    threshold = max(0.0, min(1.0, float(overlap_frac)))
+    for obj in object_boxes:
+        if box_intersection_area(face_box, obj) / face >= threshold:
+            return True
+    return False
+
+
 def center_crop_box(frame_width, frame_height):
     """Full-height crop locked to the horizontal center of the source frame."""
     crop_width = int(round(frame_height * ASPECT_RATIO))
@@ -362,14 +404,17 @@ def center_crop_box(frame_width, frame_height):
     return 'TRACK', (x1, 0, x2, frame_height)
 
 
-def densest_track_target(scene_analysis):
+def densest_track_target(scene_analysis, object_boxes=None):
     """Person/face box to TRACK when a group is too wide for a 9:16 crop.
 
     Prefers the most-moving body, then the largest face, then the largest
     person box — a full-bleed fill crop beats black letterbox bars on Shorts.
+    Faces that mostly sit inside a detected screen/laptop/phone are demoted
+    so Reddit/browser thumbnails do not beat the live webcam.
     """
     if not scene_analysis:
         return None
+    object_boxes = object_boxes or []
 
     def face_area(obj):
         fb = obj.get('face_box')
@@ -381,20 +426,40 @@ def densest_track_target(scene_analysis):
         pb = obj['person_box']
         return max(0, pb[2] - pb[0]) * max(0, pb[3] - pb[1])
 
-    best = max(
-        scene_analysis,
-        key=lambda o: (o.get('motion', 0.0), face_area(o), person_area(o)),
-    )
+    def rank(obj):
+        fb = obj.get('face_box')
+        on_screen = 1 if face_mostly_inside_object(fb, object_boxes) else 0
+        # Prefer live faces (on_screen=0) over faces painted on a monitor.
+        return (-on_screen, obj.get('motion', 0.0), face_area(obj), person_area(obj))
+
+    best = max(scene_analysis, key=rank)
     return best.get('face_box') or best['person_box']
 
 
+def compose_keeps_face_safe(face_box, composed_box, frame_width, frame_height,
+                            margin_frac=FACE_SAFE_MARGIN_FRAC):
+    """True when the face center stays inset in the crop for `composed_box`."""
+    if not face_box or not composed_box or not frame_width or not frame_height:
+        return True
+    crop = calculate_crop_box(composed_box, frame_width, frame_height)
+    crop_w = max(1.0, float(crop[2] - crop[0]))
+    margin = max(0.0, float(margin_frac)) * crop_w
+    face_cx = (float(face_box[0]) + float(face_box[2])) / 2.0
+    return (crop[0] + margin) <= face_cx <= (crop[2] - margin)
+
+
 def compose_target_with_objects(target_box, object_boxes, frame_width,
-                                max_gap_frac=OBJECT_COMPOSE_MAX_GAP_FRAC):
+                                max_gap_frac=OBJECT_COMPOSE_MAX_GAP_FRAC,
+                                frame_height=None,
+                                margin_frac=FACE_SAFE_MARGIN_FRAC):
     """Widen `target_box` to include a nearby interactive object when close.
 
     Returns the original box when nothing is near enough. The TRACK crop only
     uses the horizontal centre of this box, so composing face+screen pulls the
     frame toward the prop without forcing letterbox.
+
+    When `frame_height` is known, refuse a compose that would park the face
+    center outside the face-safe margin of the resulting 9:16 crop.
     """
     if not target_box or not object_boxes or not frame_width:
         return target_box
@@ -404,6 +469,10 @@ def compose_target_with_objects(target_box, object_boxes, frame_width,
     best = None
     best_dist = None
     for ob in object_boxes:
+        # Never compose with an object that already contains this face —
+        # that is the screen itself, not a nearby prop.
+        if face_mostly_inside_object(target_box, [ob]):
+            continue
         ox = (ob[0] + ob[2]) / 2.0
         oy = (ob[1] + ob[3]) / 2.0
         dist = ((ox - tx) ** 2 + (oy - ty) ** 2) ** 0.5
@@ -413,7 +482,11 @@ def compose_target_with_objects(target_box, object_boxes, frame_width,
             best, best_dist = ob, dist
     if best is None:
         return target_box
-    return get_enclosing_box([target_box, best])
+    composed = get_enclosing_box([target_box, best])
+    if frame_height is not None and not compose_keeps_face_safe(
+            target_box, composed, frame_width, frame_height, margin_frac):
+        return target_box
+    return composed
 
 
 def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
@@ -465,7 +538,7 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
     if num_people == 1:
         target_box = scene_analysis[0]['face_box'] or scene_analysis[0]['person_box']
         return 'TRACK', compose_target_with_objects(
-            target_box, object_boxes, frame_width)
+            target_box, object_boxes, frame_width, frame_height=frame_height)
 
     # Multiple people: if one is clearly more active than the others, focus
     # on them rather than averaging the whole group.
@@ -476,7 +549,7 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
         target = scene_analysis[idx]
         target_box = target['face_box'] or target['person_box']
         return 'TRACK', compose_target_with_objects(
-            target_box, object_boxes, frame_width)
+            target_box, object_boxes, frame_width, frame_height=frame_height)
 
     # Otherwise, fall back to enclosing the group — or, when that is too wide
     # for 9:16, fill-crop the densest subject instead of letterboxing.
@@ -486,19 +559,21 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
     max_width_for_crop = frame_height * ASPECT_RATIO
     if group_width < max_width_for_crop:
         return 'TRACK', compose_target_with_objects(
-            group_box, object_boxes, frame_width)
+            group_box, object_boxes, frame_width, frame_height=frame_height)
     if group_framing == 'fill':
         return 'TRACK', compose_target_with_objects(
-            densest_track_target(scene_analysis), object_boxes, frame_width)
+            densest_track_target(scene_analysis, object_boxes),
+            object_boxes, frame_width, frame_height=frame_height)
     return 'LETTERBOX', None
 
 
-def plan_object_compose(scenes_analysis, frame_width):
+def plan_object_compose(scenes_analysis, frame_width, frame_height=None):
     """Re-compose TRACK targets with interactive objects after speaker focus.
 
     Speaker focus may replace `target_box` with a face; this pass pulls a
     nearby screen/laptop/phone back into the frame. When a face-zoom region
     was already planned, clear it — a tight face crop would drop the prop.
+    Refuse compose when it would clip the talker's face past the safe margin.
     """
     count = 0
     for scene in scenes_analysis:
@@ -508,7 +583,14 @@ def plan_object_compose(scenes_analysis, frame_width):
         if not objects:
             continue
         before = scene.get('target_box')
-        after = compose_target_with_objects(before, objects, frame_width)
+        height = frame_height
+        if height is None:
+            # Prefer an explicit height; fall back to a full-height TRACK box.
+            tb = before or []
+            if len(tb) == 4 and tb[3] > tb[1]:
+                height = int(tb[3] - tb[1]) if tb[1] == 0 else None
+        after = compose_target_with_objects(
+            before, objects, frame_width, frame_height=height)
         if after is not None and after != before:
             scene['target_box'] = after
             scene.pop('zoom_region', None)
@@ -2175,7 +2257,8 @@ def cli():
     # After face zoom: widen toward nearby props and clear any face-zoom that
     # would have cropped the screen/device back out of frame.
     if args.object_compose == 'auto':
-        composed = plan_object_compose(scenes_analysis, original_width)
+        composed = plan_object_compose(
+            scenes_analysis, original_width, frame_height=original_height)
         if composed:
             print(f"   object-compose: widened {composed} TRACK scene(s) toward "
                   f"nearby screen/device")

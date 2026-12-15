@@ -260,19 +260,63 @@ SILENCE_RMS = 0.002  # below this (of full scale) nobody can be "speaking"
 MAX_SCORED_FACE_TRACKS = 6
 
 
-def tracks_worth_scoring(tracks, limit=MAX_SCORED_FACE_TRACKS):
+def _median_track_box(track, start_frame, end_frame):
+    """Median face box for a track, or None when empty."""
+    try:
+        return median_box(track, start_frame, end_frame)
+    except Exception:
+        return None
+
+
+def track_looks_like_screen_face(track, object_boxes, start_frame, end_frame):
+    """True when the track's median face mostly sits inside a screen/laptop."""
+    if not object_boxes:
+        return False
+    import main as autocrop_main
+    box = _median_track_box(track, start_frame, end_frame)
+    if not box:
+        return False
+    return autocrop_main.face_mostly_inside_object(box, object_boxes)
+
+
+def tracks_worth_scoring(tracks, limit=MAX_SCORED_FACE_TRACKS,
+                         object_boxes=None, start_frame=None, end_frame=None):
     """The faces on screen the longest, up to `limit`.
 
-    Fewer tracks than `limit` are returned unchanged. `limit <= 0` keeps
-    every track.
+    Fewer tracks than `limit` are returned unchanged (original order) when
+    there are no screen-object boxes to demote. `limit <= 0` keeps every
+    track. When interactive object boxes are provided, faces that sit mostly
+    inside a tv/laptop/phone are ranked last so screen-share thumbnails do
+    not crowd out live webcam speakers.
     """
-    if not tracks or limit is None or limit <= 0 or len(tracks) <= limit:
+    if not tracks:
+        return []
+    object_boxes = object_boxes or []
+    under_cap = limit is None or limit <= 0 or len(tracks) <= limit
+    if under_cap and not object_boxes:
         return list(tracks)
+
+    def is_screen(track):
+        return track_looks_like_screen_face(
+            track, object_boxes, start_frame, end_frame)
+
     ranked = sorted(
         tracks,
-        key=lambda track: (-len(track.get("boxes") or {}), track.get("id", 0)),
+        key=lambda track: (
+            1 if is_screen(track) else 0,
+            -len(track.get("boxes") or {}),
+            track.get("id", 0),
+        ),
     )
-    return ranked[:limit]
+    if under_cap:
+        # Keep every track, but live webcam faces first.
+        return ranked
+    live = [t for t in ranked if not is_screen(t)]
+    screen = [t for t in ranked if is_screen(t)]
+    kept = live[:limit]
+    if len(kept) < limit:
+        kept.extend(screen[: limit - len(kept)])
+    return kept
 
 
 def score_speaking(video_path, scene, tracks, fps, log=None):
@@ -714,28 +758,50 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
                           "start_frame": span[0]}
             continue
         tracked = len(tracks)
-        tracks = tracks_worth_scoring(tracks)
+        object_boxes = scene.get("object_boxes") or full.get("object_boxes") or []
+        tracks = tracks_worth_scoring(
+            tracks, object_boxes=object_boxes,
+            start_frame=scene["start_frame"], end_frame=scene["end_frame"])
         if len(tracks) < tracked:
             log(f"   speaker-focus: scene {idx + 1} scoring {len(tracks)} of "
-                f"{tracked} face tracks, the ones on screen longest")
+                f"{tracked} face tracks, preferring live faces over screens")
         if frame_width and faces_share_one_crop(
                 tracks, scene.get("target_box"), frame_width, frame_height,
                 scene["start_frame"], scene["end_frame"]):
-            longest = max(tracks, key=lambda track: len(track.get("boxes") or {}))
+            # Still score who is talking so focus/target follow the speaker
+            # even when a pan is unnecessary (Astra: linger on silent listener).
+            scores = score_speaking(video_path, scene, tracks, fps, log=log)
+            focus = max(tracks, key=lambda track: len(track.get("boxes") or {}))
+            if scores:
+                focus = max(
+                    tracks,
+                    key=lambda track: (
+                        _speaking_fraction(scores, track, scene["start_frame"]),
+                        len(track.get("boxes") or {}),
+                        -track.get("id", 0),
+                    ),
+                )
+                scene["target_box"] = median_box(
+                    focus, scene["start_frame"], scene["end_frame"])
             if face_paths:
                 scene["face_boxes"] = _face_path(
-                    longest, scene["start_frame"], scene["end_frame"])
+                    focus, scene["start_frame"], scene["end_frame"])
             if zoom_faces:
                 scene["focus_face"] = median_box(
-                    longest, scene["start_frame"], scene["end_frame"])
+                    focus, scene["start_frame"], scene["end_frame"])
             scene["speaker"] = {
-                "kind": "unsplit", "reason": "same-crop", "tracks": len(tracks),
+                "kind": "unsplit",
+                "reason": "same-crop-scored" if scores else "same-crop",
+                "tracks": len(tracks),
+                "track_id": focus.get("id"),
             }
             log(f"   speaker-focus: scene {idx + 1} has {len(tracks)} faces in "
-                f"one crop; skipping speaker score")
+                f"one crop; "
+                + ("scored active speaker without splitting"
+                   if scores else "skipping speaker score"))
             cover_scene([scene], full)
             out.append(scene)
-            debug[idx] = {"tracks": tracks, "scores": None, "segments": None,
+            debug[idx] = {"tracks": tracks, "scores": scores, "segments": None,
                           "start_frame": span[0]}
             continue
         scores = score_speaking(video_path, scene, tracks, fps, log=log)
