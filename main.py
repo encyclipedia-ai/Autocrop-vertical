@@ -38,10 +38,14 @@ OBJECT_COMPOSE_MAX_GAP_FRAC = 0.45
 # from either vertical edge after object-compose. Astra framing reviews on
 # podcast/desk-cam shorts flagged cut-off faces when face+screen unions
 # parked the webcam on the crop edge.
-FACE_SAFE_MARGIN_FRAC = 0.16
+FACE_SAFE_MARGIN_FRAC = 0.20
 # A face whose area mostly overlaps a YOLO tv/laptop/phone is treated as
 # on-screen content (Reddit/browser thumbnails), not a live speaker.
 SCREEN_FACE_OVERLAP_FRAC = 0.55
+# Refuse face+screen compose when the object area dwarfs the face — desktop
+# captures with a tiny webcam strip were getting pulled into the browser pane
+# (Astra run-002: moses / H3 desktop clips).
+OBJECT_COMPOSE_MAX_AREA_RATIO = 4.0
 
 # Lazy-loaded models — initialized on first use so that importing the module
 # or running --help doesn't trigger heavyweight model loading.
@@ -404,6 +408,22 @@ def center_crop_box(frame_width, frame_height):
     return 'TRACK', (x1, 0, x2, frame_height)
 
 
+def screens_for_face_demotion(object_boxes, frame_width=None, frame_height=None):
+    """Screen/laptop boxes usable to demote embedded faces.
+
+    Near-full-frame detections are ignored: desktop captures often label the
+    entire display (browser + webcam strip) as one laptop, which would mark
+    every live webcam face as "on screen".
+    """
+    object_boxes = object_boxes or []
+    if not object_boxes or not frame_width or not frame_height:
+        return object_boxes
+    frame_area = float(frame_width) * float(frame_height)
+    if frame_area <= 0:
+        return object_boxes
+    return [ob for ob in object_boxes if _box_area(ob) < 0.65 * frame_area]
+
+
 def person_looks_like_screen_face(obj, object_boxes):
     """True when this detection's face mostly sits on a tv/laptop/phone."""
     if not object_boxes:
@@ -411,7 +431,8 @@ def person_looks_like_screen_face(obj, object_boxes):
     return face_mostly_inside_object(obj.get('face_box'), object_boxes)
 
 
-def prefer_live_people(scene_analysis, object_boxes=None):
+def prefer_live_people(scene_analysis, object_boxes=None,
+                       frame_width=None, frame_height=None):
     """Drop screen-thumbnail people when any live studio person remains.
 
     Astra reviews of desk-cam + Reddit/browser shares showed YOLO treating
@@ -421,7 +442,8 @@ def prefer_live_people(scene_analysis, object_boxes=None):
     """
     if not scene_analysis:
         return scene_analysis
-    object_boxes = object_boxes or []
+    object_boxes = screens_for_face_demotion(
+        object_boxes, frame_width, frame_height)
     if not object_boxes:
         return scene_analysis
     live = [obj for obj in scene_analysis
@@ -429,18 +451,25 @@ def prefer_live_people(scene_analysis, object_boxes=None):
     return live if live else scene_analysis
 
 
-def densest_track_target(scene_analysis, object_boxes=None):
+def densest_track_target(scene_analysis, object_boxes=None,
+                         frame_width=None, frame_height=None):
     """Person/face box to TRACK when a group is too wide for a 9:16 crop.
 
     Prefers the most-moving body, then the largest face, then the largest
     person box — a full-bleed fill crop beats black letterbox bars on Shorts.
     Faces that mostly sit inside a detected screen/laptop/phone are demoted
     so Reddit/browser thumbnails do not beat the live webcam.
+
+    Always returns a face box when one exists — person boxes on desktop
+    captures often cover the whole webcam chrome and pull the crop too wide.
     """
     if not scene_analysis:
         return None
     object_boxes = object_boxes or []
-    scene_analysis = prefer_live_people(scene_analysis, object_boxes)
+    demote_boxes = screens_for_face_demotion(
+        object_boxes, frame_width, frame_height)
+    scene_analysis = prefer_live_people(
+        scene_analysis, object_boxes, frame_width, frame_height)
 
     def face_area(obj):
         fb = obj.get('face_box')
@@ -454,9 +483,11 @@ def densest_track_target(scene_analysis, object_boxes=None):
 
     def rank(obj):
         fb = obj.get('face_box')
-        on_screen = 1 if face_mostly_inside_object(fb, object_boxes) else 0
+        on_screen = 1 if face_mostly_inside_object(fb, demote_boxes) else 0
         # Prefer live faces (on_screen=0) over faces painted on a monitor.
-        return (-on_screen, obj.get('motion', 0.0), face_area(obj), person_area(obj))
+        # Face area outranks motion so a quiet webcam talker beats a large
+        # browser panel that YOLO labeled as a person without a good face.
+        return (-on_screen, face_area(obj), obj.get('motion', 0.0), person_area(obj))
 
     best = max(scene_analysis, key=rank)
     return best.get('face_box') or best['person_box']
@@ -474,10 +505,17 @@ def compose_keeps_face_safe(face_box, composed_box, frame_width, frame_height,
     return (crop[0] + margin) <= face_cx <= (crop[2] - margin)
 
 
+def _box_area(box):
+    if not box or len(box) < 4:
+        return 0.0
+    return max(0.0, float(box[2] - box[0])) * max(0.0, float(box[3] - box[1]))
+
+
 def compose_target_with_objects(target_box, object_boxes, frame_width,
                                 max_gap_frac=OBJECT_COMPOSE_MAX_GAP_FRAC,
                                 frame_height=None,
-                                margin_frac=FACE_SAFE_MARGIN_FRAC):
+                                margin_frac=FACE_SAFE_MARGIN_FRAC,
+                                max_area_ratio=OBJECT_COMPOSE_MAX_AREA_RATIO):
     """Widen `target_box` to include a nearby interactive object when close.
 
     Returns the original box when nothing is near enough. The TRACK crop only
@@ -486,18 +524,25 @@ def compose_target_with_objects(target_box, object_boxes, frame_width,
 
     When `frame_height` is known, refuse a compose that would park the face
     center outside the face-safe margin of the resulting 9:16 crop.
+
+    Also refuse when the object area is many times larger than the face/subject
+    — typical desktop + webcam strip layouts where composing with the browser
+    pane swallows the talker.
     """
     if not target_box or not object_boxes or not frame_width:
         return target_box
     tx = (target_box[0] + target_box[2]) / 2.0
     ty = (target_box[1] + target_box[3]) / 2.0
     max_gap = max_gap_frac * float(frame_width)
+    subject_area = _box_area(target_box)
     best = None
     best_dist = None
     for ob in object_boxes:
         # Never compose with an object that already contains this face —
         # that is the screen itself, not a nearby prop.
         if face_mostly_inside_object(target_box, [ob]):
+            continue
+        if subject_area > 0 and _box_area(ob) > subject_area * max_area_ratio:
             continue
         ox = (ob[0] + ob[2]) / 2.0
         oy = (ob[1] + ob[3]) / 2.0
@@ -548,7 +593,8 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
 
     effective_threshold = 0.0 if crop_mode == 'subject' else motion_threshold
     object_boxes = object_boxes or []
-    scene_analysis = prefer_live_people(scene_analysis, object_boxes)
+    scene_analysis = prefer_live_people(
+        scene_analysis, object_boxes, frame_width, frame_height)
 
     num_people = len(scene_analysis)
     if num_people == 0:
@@ -589,7 +635,8 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
             group_box, object_boxes, frame_width, frame_height=frame_height)
     if group_framing == 'fill':
         return 'TRACK', compose_target_with_objects(
-            densest_track_target(scene_analysis, object_boxes),
+            densest_track_target(
+                scene_analysis, object_boxes, frame_width, frame_height),
             object_boxes, frame_width, frame_height=frame_height)
     return 'LETTERBOX', None
 
