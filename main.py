@@ -38,7 +38,7 @@ OBJECT_COMPOSE_MAX_GAP_FRAC = 0.45
 # from either vertical edge after object-compose. Astra framing reviews on
 # podcast/desk-cam shorts flagged cut-off faces when face+screen unions
 # parked the webcam on the crop edge.
-FACE_SAFE_MARGIN_FRAC = 0.12
+FACE_SAFE_MARGIN_FRAC = 0.16
 # A face whose area mostly overlaps a YOLO tv/laptop/phone is treated as
 # on-screen content (Reddit/browser thumbnails), not a live speaker.
 SCREEN_FACE_OVERLAP_FRAC = 0.55
@@ -404,6 +404,31 @@ def center_crop_box(frame_width, frame_height):
     return 'TRACK', (x1, 0, x2, frame_height)
 
 
+def person_looks_like_screen_face(obj, object_boxes):
+    """True when this detection's face mostly sits on a tv/laptop/phone."""
+    if not object_boxes:
+        return False
+    return face_mostly_inside_object(obj.get('face_box'), object_boxes)
+
+
+def prefer_live_people(scene_analysis, object_boxes=None):
+    """Drop screen-thumbnail people when any live studio person remains.
+
+    Astra reviews of desk-cam + Reddit/browser shares showed YOLO treating
+    faces inside the monitor as people and winning the crop. When both live
+    and on-screen faces exist, ignore the screen faces for framing. If every
+    detection is on a screen, keep them (screen-share-only shot).
+    """
+    if not scene_analysis:
+        return scene_analysis
+    object_boxes = object_boxes or []
+    if not object_boxes:
+        return scene_analysis
+    live = [obj for obj in scene_analysis
+            if not person_looks_like_screen_face(obj, object_boxes)]
+    return live if live else scene_analysis
+
+
 def densest_track_target(scene_analysis, object_boxes=None):
     """Person/face box to TRACK when a group is too wide for a 9:16 crop.
 
@@ -415,6 +440,7 @@ def densest_track_target(scene_analysis, object_boxes=None):
     if not scene_analysis:
         return None
     object_boxes = object_boxes or []
+    scene_analysis = prefer_live_people(scene_analysis, object_boxes)
 
     def face_area(obj):
         fb = obj.get('face_box')
@@ -522,6 +548,7 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
 
     effective_threshold = 0.0 if crop_mode == 'subject' else motion_threshold
     object_boxes = object_boxes or []
+    scene_analysis = prefer_live_people(scene_analysis, object_boxes)
 
     num_people = len(scene_analysis)
     if num_people == 0:
