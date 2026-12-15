@@ -81,6 +81,43 @@ class CropModeTests(unittest.TestCase):
         composed = main.compose_target_with_objects(face, [far], frame_width=200)
         self.assertEqual(composed, face)
 
+    def test_compose_skips_object_that_contains_the_face(self):
+        # Face painted on the laptop itself — do not "compose" with the screen.
+        face = [50, 40, 80, 70]
+        laptop = [20, 20, 120, 100]
+        composed = main.compose_target_with_objects(face, [laptop], frame_width=200)
+        self.assertEqual(composed, face)
+
+    def test_compose_refuses_when_face_would_leave_safe_margin(self):
+        # Wide union would center between face and far screen, clipping the face.
+        face = [10, 20, 40, 70]
+        screen = [150, 20, 199, 90]
+        composed = main.compose_target_with_objects(
+            face, [screen], frame_width=200, frame_height=160,
+            max_gap_frac=1.0)
+        self.assertEqual(composed, face)
+
+    def test_face_mostly_inside_object(self):
+        face = [50, 40, 80, 70]
+        laptop = [20, 20, 120, 100]
+        self.assertTrue(main.face_mostly_inside_object(face, [laptop]))
+        self.assertFalse(main.face_mostly_inside_object(face, [[150, 20, 190, 80]]))
+
+    def test_densest_track_prefers_live_face_over_screen_face(self):
+        live = {
+            "person_box": [90, 80, 150, 220],
+            "face_box": [100, 90, 140, 140],
+            "motion": 0.05,
+        }
+        on_screen = {
+            "person_box": [480, 180, 700, 400],
+            "face_box": [500, 200, 580, 280],
+            "motion": 0.4,
+        }
+        laptop = [[480, 180, 700, 400]]
+        box = main.densest_track_target([on_screen, live], object_boxes=laptop)
+        self.assertEqual(box, live["face_box"])
+
     def test_fill_tracks_lone_object_when_nobody_detected(self):
         screen = [40, 20, 120, 80]
         strategy, box = main.decide_cropping_strategy(
