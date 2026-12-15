@@ -771,10 +771,20 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
             # Still score who is talking so focus/target follow the speaker
             # even when a pan is unnecessary (Astra: linger on silent listener).
             scores = score_speaking(video_path, scene, tracks, fps, log=log)
-            focus = max(tracks, key=lambda track: len(track.get("boxes") or {}))
+            # Prefer live webcam faces when picking same-crop focus so a
+            # Reddit thumbnail does not win on weak/noisy ASD scores.
+            focus_pool = tracks
+            live_tracks = [
+                t for t in tracks
+                if not track_looks_like_screen_face(
+                    t, object_boxes, scene["start_frame"], scene["end_frame"])
+            ]
+            if live_tracks:
+                focus_pool = live_tracks
+            focus = max(focus_pool, key=lambda track: len(track.get("boxes") or {}))
             if scores:
                 focus = max(
-                    tracks,
+                    focus_pool,
                     key=lambda track: (
                         _speaking_fraction(scores, track, scene["start_frame"]),
                         len(track.get("boxes") or {}),

@@ -118,6 +118,38 @@ class CropModeTests(unittest.TestCase):
         box = main.densest_track_target([on_screen, live], object_boxes=laptop)
         self.assertEqual(box, live["face_box"])
 
+    def test_prefer_live_people_drops_screen_faces_when_live_exists(self):
+        live = {
+            "person_box": [90, 80, 150, 220],
+            "face_box": [100, 90, 140, 140],
+            "motion": 0.05,
+        }
+        on_screen = {
+            "person_box": [480, 180, 700, 400],
+            "face_box": [500, 200, 580, 280],
+            "motion": 0.9,
+        }
+        laptop = [[480, 180, 700, 400]]
+        kept = main.prefer_live_people([on_screen, live], object_boxes=laptop)
+        self.assertEqual(kept, [live])
+        # Decide must not track the Reddit face when a live person is present.
+        strategy, box = main.decide_cropping_strategy(
+            [on_screen, live], frame_height=360, motion_threshold=0.5,
+            crop_mode="auto", frame_width=640, group_framing="fill",
+            object_boxes=laptop)
+        self.assertEqual(strategy, "TRACK")
+        self.assertEqual(box[0], live["face_box"][0])
+
+    def test_prefer_live_people_keeps_screen_only_cast(self):
+        on_screen = {
+            "person_box": [480, 180, 700, 400],
+            "face_box": [500, 200, 580, 280],
+            "motion": 0.1,
+        }
+        laptop = [[480, 180, 700, 400]]
+        kept = main.prefer_live_people([on_screen], object_boxes=laptop)
+        self.assertEqual(kept, [on_screen])
+
     def test_fill_tracks_lone_object_when_nobody_detected(self):
         screen = [40, 20, 120, 80]
         strategy, box = main.decide_cropping_strategy(
