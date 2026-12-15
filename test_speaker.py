@@ -69,6 +69,16 @@ class SpeakerTurnSegmentation(unittest.TestCase):
                                              min_dwell_sec=1.0, smooth_sec=0)
         self.assertEqual([s["speaker"] for s in segs], [0])
 
+    def test_near_tie_scores_do_not_clear_speaker_under_default_margin(self):
+        # Both faces "speak" above threshold but only 0.1 apart — default
+        # margin (0.22) should keep a single clear-speaker track rather than
+        # flapping to a reacting listener (Astra: missing-pan / wrong-subject).
+        a = np.full(240, 0.85)
+        b = np.full(240, 0.75)
+        segs = speaker.segment_speaker_turns(
+            {0: a, 1: b}, 0, 240, FPS, min_dwell_sec=1.0, smooth_sec=0)
+        self.assertEqual([s["speaker"] for s in segs], [0])
+
     def test_silence_holds_current_speaker(self):
         segs = speaker.segment_speaker_turns(
             scores(300, t0=[(0, 60)], t1=[(200, 300)]), 0, 300, FPS,

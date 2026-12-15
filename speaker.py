@@ -399,7 +399,7 @@ def _smooth(values, window):
 
 
 def segment_speaker_turns(scores, start_frame, end_frame, fps,
-                          min_dwell_sec=1.2, on_threshold=0.5, margin=0.15,
+                          min_dwell_sec=1.2, on_threshold=0.5, margin=0.22,
                           smooth_sec=0.3, overlap="loudest"):
     """Turn per-track speaking scores into speaker segments.
 
@@ -414,6 +414,10 @@ def segment_speaker_turns(scores, start_frame, end_frame, fps,
     A candidate has to persist for min_dwell_sec before the framing follows
     it, and a new segment lasts at least min_dwell_sec; interjections shorter
     than that never move the frame.
+
+    Margin defaults to 0.22 (was 0.15): Astra reviews of podcast shorts still
+    flagged reaction-driven pans onto silent listeners when two faces scored
+    close together.
 
     Returns [{start_frame, end_frame, speaker: track_id|'group', confidence}]
     covering [start_frame, end_frame). Leading frames before the first
