@@ -97,6 +97,14 @@ class CropModeTests(unittest.TestCase):
             max_gap_frac=1.0)
         self.assertEqual(composed, face)
 
+    def test_compose_skips_oversized_desktop_panel(self):
+        # Webcam strip + giant browser: composing swallows the talker.
+        face = [10, 200, 50, 250]  # 40x50
+        desktop = [60, 10, 190, 180]  # 130x170 ≫ 4× face area
+        composed = main.compose_target_with_objects(
+            face, [desktop], frame_width=200)
+        self.assertEqual(composed, face)
+
     def test_face_mostly_inside_object(self):
         face = [50, 40, 80, 70]
         laptop = [20, 20, 120, 100]
@@ -117,6 +125,21 @@ class CropModeTests(unittest.TestCase):
         laptop = [[480, 180, 700, 400]]
         box = main.densest_track_target([on_screen, live], object_boxes=laptop)
         self.assertEqual(box, live["face_box"])
+
+    def test_densest_prefers_larger_face_over_motion(self):
+        # Quiet webcam talker beats a busy but tiny / weak face detection.
+        quiet = {
+            "person_box": [80, 80, 160, 220],
+            "face_box": [100, 90, 140, 140],  # 40x50
+            "motion": 0.02,
+        }
+        busy = {
+            "person_box": [400, 100, 700, 400],
+            "face_box": [500, 120, 520, 145],  # 20x25
+            "motion": 0.9,
+        }
+        box = main.densest_track_target([busy, quiet])
+        self.assertEqual(box, quiet["face_box"])
 
     def test_prefer_live_people_drops_screen_faces_when_live_exists(self):
         live = {
@@ -149,6 +172,25 @@ class CropModeTests(unittest.TestCase):
         laptop = [[480, 180, 700, 400]]
         kept = main.prefer_live_people([on_screen], object_boxes=laptop)
         self.assertEqual(kept, [on_screen])
+
+    def test_full_frame_laptop_does_not_demote_webcam(self):
+        # Desktop capture labels the whole display as one laptop — including
+        # the webcam strip. Near-full-frame boxes must not mark live faces
+        # as on-screen.
+        live = {
+            "person_box": [1700, 900, 1900, 1070],
+            "face_box": [1740, 920, 1860, 1040],
+            "motion": 0.05,
+        }
+        laptop = [[0, 0, 1920, 1000]]  # ~96% of 1920x1080
+        demote = main.screens_for_face_demotion(laptop, 1920, 1080)
+        self.assertEqual(demote, [])
+        kept = main.prefer_live_people(
+            [live], object_boxes=laptop, frame_width=1920, frame_height=1080)
+        self.assertEqual(kept, [live])
+        box = main.densest_track_target(
+            [live], object_boxes=laptop, frame_width=1920, frame_height=1080)
+        self.assertEqual(box, live["face_box"])
 
     def test_fill_tracks_lone_object_when_nobody_detected(self):
         screen = [40, 20, 120, 80]
