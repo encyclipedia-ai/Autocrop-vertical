@@ -53,6 +53,45 @@ class CropModeTests(unittest.TestCase):
         self.assertEqual(strategy, "TRACK")
         self.assertEqual(box, [65, 15, 85, 40])  # face of second (more active)
 
+    def test_studio_shot_does_not_collapse_to_a_bottom_desk(self):
+        host = {
+            "person_box": [400, 180, 760, 980],
+            "face_box": [480, 220, 680, 500],
+            "motion": 0.2,
+        }
+        desk = {
+            "person_box": [200, 820, 1100, 1070],
+            "face_box": None,
+            "motion": 0.05,
+        }
+        kept = main.prefer_live_people(
+            [host, desk], frame_width=1920, frame_height=1080)
+        self.assertIn(host, kept)
+        self.assertIn(desk, kept)
+
+    def test_auto_ignores_background_faces_and_faceless_motion(self):
+        # run-005: kids and a desk blob were beating the host.
+        host = {
+            "person_box": [400, 200, 760, 1000],
+            "face_box": [480, 240, 680, 520],  # 200x280
+            "motion": 0.1,
+        }
+        kid = {
+            "person_box": [40, 40, 140, 180],
+            "face_box": [60, 50, 110, 110],  # 50x60, ~5% of the host
+            "motion": 0.95,
+        }
+        desk = {
+            "person_box": [200, 800, 1200, 1070],
+            "face_box": None,
+            "motion": 1.4,
+        }
+        strategy, box = main.decide_cropping_strategy(
+            [kid, desk, host], 1080, motion_threshold=0.5,
+            crop_mode="auto", frame_width=1920, group_framing="fill")
+        self.assertEqual(strategy, "TRACK")
+        self.assertEqual(box, host["face_box"])
+
     def test_auto_fills_densest_subject_when_group_is_too_wide(self):
         # Default group_framing='fill' tracks the densest subject instead of
         # letterboxing a group that cannot fit in 9:16.

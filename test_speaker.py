@@ -432,6 +432,38 @@ class SceneSplitting(unittest.TestCase):
         self.assertTrue(any("one crop" in line for line in logs))
         self.assertIsNotNone(debug[0]["scores"])
 
+    def test_tracks_worth_scoring_drops_tiny_background_faces(self):
+        host = {"id": 0, "boxes": {n: [100, 80, 260, 280] for n in range(20)}}
+        kid = {"id": 1, "boxes": {n: [800, 40, 860, 100] for n in range(40)}}
+        kept = speaker.tracks_worth_scoring([kid, host])
+        self.assertEqual([track["id"] for track in kept], [0])
+
+    def test_same_crop_retarget_that_clips_the_other_face_splits(self):
+        # Both centers fit the current window. Recentering on the left
+        # talker pushes the right face out, so the scene must split.
+        scene = self.scene()
+        scene["strategy"] = "TRACK"
+        scene["target_box"] = [246, 0, 854, 1080]
+        tracks = [
+            {"id": 0, "first": 0, "last": 239,
+             "boxes": {n: [240, 200, 320, 320] for n in range(240)}},
+            {"id": 1, "first": 0, "last": 239,
+             "boxes": {n: [780, 200, 860, 320] for n in range(240)}},
+        ]
+        original = (speaker.track_faces, speaker.score_speaking)
+        speaker.track_faces = lambda *a, **k: tracks
+        speaker.score_speaking = lambda *a, **k: scores(
+            240, t0=[(0, 120)], t1=[(120, 240)])
+        try:
+            out, _ = speaker.apply_speaker_focus(
+                "unused.mp4", [scene], FPS, 1080,
+                lambda a, h: ("TRACK", [246, 0, 854, 1080]),
+                min_dwell_sec=1.0, log=lambda *_: None, frame_width=1920)
+        finally:
+            speaker.track_faces, speaker.score_speaking = original
+        self.assertEqual([s["speaker"]["track_id"] for s in out], [0, 1])
+        self.assertEqual(out[1]["boundary_source"], "speaker-turn")
+
     def test_tracks_worth_scoring_demotes_faces_on_screens(self):
         live = {"id": 0, "boxes": {n: [100, 100, 140, 150] for n in range(10)}}
         # Longer-lived face painted on a laptop — must not crowd out the webcam.

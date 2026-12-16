@@ -58,6 +58,11 @@ NEAR_FULL_FRAME_SCREEN_FRAC = 0.65
 # Refuse TRACK on a lone screen/laptop that already covers most of the frame
 # — that recreates letterboxed desktop with a tiny webcam at the bottom.
 OBJECT_TRACK_MAX_AREA_FRAC = 0.45
+# A face smaller than this fraction of the largest face in the same shot is
+# a background extra (kids, couch, far wall), not a host. Faceless boxes
+# below the cutoff are desks and torsos. Astra run-005 panned off the host
+# onto both.
+FOREGROUND_FACE_AREA_RATIO = 0.35
 
 # Lazy-loaded models — initialized on first use so that importing the module
 # or running --help doesn't trigger heavyweight model loading.
@@ -503,6 +508,9 @@ def prefer_live_people(scene_analysis, object_boxes=None,
     Near-full-frame laptop labels skip demotion (they'd mark the webcam as
     on-screen too). In that desktop-share case, strip faces still win over
     large mid-frame browser thumbnails (run-004 moses / temptation).
+
+    A low box without a screen in frame is not a webcam strip — studio desks
+    were replacing the hosts (run-005).
     """
     if not scene_analysis:
         return scene_analysis
@@ -513,8 +521,11 @@ def prefer_live_people(scene_analysis, object_boxes=None,
         if strip:
             return strip
         return scene_analysis
+    # No screen in the shot: a low box is a desk or a seated host, not a
+    # webcam strip. Isolating it here dropped the people actually talking
+    # (Astra run-005 desk holds).
     if not demote:
-        return strip if strip else scene_analysis
+        return scene_analysis
     live = [obj for obj in scene_analysis
             if not person_looks_like_screen_face(obj, demote)]
     if live:
@@ -541,6 +552,7 @@ def densest_track_target(scene_analysis, object_boxes=None,
         object_boxes, frame_width, frame_height)
     scene_analysis = prefer_live_people(
         scene_analysis, object_boxes, frame_width, frame_height)
+    scene_analysis = foreground_people(scene_analysis)
 
     def face_area(obj):
         fb = obj.get('face_box')
@@ -593,6 +605,24 @@ def _box_area(box):
     if not box or len(box) < 4:
         return 0.0
     return max(0.0, float(box[2] - box[0])) * max(0.0, float(box[3] - box[1]))
+
+
+def foreground_people(scene_analysis, min_ratio=FOREGROUND_FACE_AREA_RATIO):
+    """Keep talker-scale faces. Drop tiny background faces and faceless blobs.
+
+    When a real face is present, a much smaller face is someone in the back
+    of the room, and a detection with no face is a desk or torso. Those were
+    winning motion and densest-fill over the host (Astra run-005).
+    """
+    if not scene_analysis or len(scene_analysis) < 2:
+        return scene_analysis
+    areas = [_box_area(obj.get("face_box")) for obj in scene_analysis]
+    largest = max(areas) if areas else 0.0
+    if largest <= 0:
+        return scene_analysis
+    cutoff = largest * float(min_ratio)
+    kept = [obj for obj, area in zip(scene_analysis, areas) if area >= cutoff]
+    return kept or scene_analysis
 
 
 def compose_target_with_objects(target_box, object_boxes, frame_width,
@@ -679,6 +709,7 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
     object_boxes = object_boxes or []
     scene_analysis = prefer_live_people(
         scene_analysis, object_boxes, frame_width, frame_height)
+    scene_analysis = foreground_people(scene_analysis)
 
     num_people = len(scene_analysis)
     if num_people == 0:

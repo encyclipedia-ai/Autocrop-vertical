@@ -279,6 +279,43 @@ def track_looks_like_screen_face(track, object_boxes, start_frame, end_frame):
     return autocrop_main.face_mostly_inside_object(box, object_boxes)
 
 
+def _track_face_area(track):
+    """Median face-box area for a track, or 0 when it has no boxes."""
+    areas = []
+    for box in (track.get("boxes") or {}).values():
+        if not box or len(box) < 4:
+            continue
+        areas.append(
+            max(0.0, float(box[2] - box[0])) * max(0.0, float(box[3] - box[1]))
+        )
+    if not areas:
+        return 0.0
+    areas.sort()
+    return areas[len(areas) // 2]
+
+
+def foreground_face_tracks(tracks, min_ratio=None):
+    """Drop faces much smaller than the largest track in this set.
+
+    Background extras (kids, couch, far wall) otherwise fill the scoring cap
+    and steal speaker turns from the hosts. Compared only among the tracks
+    passed in — screen faces are filtered by the caller first so a tiny
+    webcam is not dropped for being smaller than a browser thumbnail.
+    """
+    import main as autocrop_main
+    if min_ratio is None:
+        min_ratio = autocrop_main.FOREGROUND_FACE_AREA_RATIO
+    if not tracks or len(tracks) < 2:
+        return list(tracks)
+    areas = [_track_face_area(track) for track in tracks]
+    largest = max(areas)
+    if largest <= 0:
+        return list(tracks)
+    cutoff = largest * float(min_ratio)
+    kept = [track for track, area in zip(tracks, areas) if area >= cutoff]
+    return kept or list(tracks)
+
+
 def tracks_worth_scoring(tracks, limit=MAX_SCORED_FACE_TRACKS,
                          object_boxes=None, start_frame=None, end_frame=None):
     """The faces on screen the longest, up to `limit`.
@@ -287,21 +324,28 @@ def tracks_worth_scoring(tracks, limit=MAX_SCORED_FACE_TRACKS,
     there are no screen-object boxes to demote. `limit <= 0` keeps every
     track. When interactive object boxes are provided, faces that sit mostly
     inside a tv/laptop/phone are ranked last so screen-share thumbnails do
-    not crowd out live webcam speakers.
+    not crowd out live webcam speakers. Tiny background faces are dropped
+    before the cap so they cannot crowd out the hosts.
     """
     if not tracks:
         return []
     object_boxes = object_boxes or []
-    under_cap = limit is None or limit <= 0 or len(tracks) <= limit
-    if under_cap and not object_boxes:
-        return list(tracks)
 
     def is_screen(track):
+        if not object_boxes:
+            return False
         return track_looks_like_screen_face(
             track, object_boxes, start_frame, end_frame)
 
+    live = foreground_face_tracks([track for track in tracks if not is_screen(track)])
+    screen = [track for track in tracks if is_screen(track)]
+    pool = live + screen
+    under_cap = limit is None or limit <= 0 or len(pool) <= limit
+    if under_cap and not object_boxes:
+        return list(pool)
+
     ranked = sorted(
-        tracks,
+        pool,
         key=lambda track: (
             1 if is_screen(track) else 0,
             -len(track.get("boxes") or {}),
@@ -311,11 +355,11 @@ def tracks_worth_scoring(tracks, limit=MAX_SCORED_FACE_TRACKS,
     if under_cap:
         # Keep every track, but live webcam faces first.
         return ranked
-    live = [t for t in ranked if not is_screen(t)]
-    screen = [t for t in ranked if is_screen(t)]
-    kept = live[:limit]
+    live_ranked = [t for t in ranked if not is_screen(t)]
+    screen_ranked = [t for t in ranked if is_screen(t)]
+    kept = live_ranked[:limit]
     if len(kept) < limit:
-        kept.extend(screen[: limit - len(kept)])
+        kept.extend(screen_ranked[: limit - len(kept)])
     return kept
 
 
@@ -769,6 +813,7 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
         if len(tracks) < tracked:
             log(f"   speaker-focus: scene {idx + 1} scoring {len(tracks)} of "
                 f"{tracked} face tracks, preferring live faces over screens")
+        scores = None
         if frame_width and faces_share_one_crop(
                 tracks, scene.get("target_box"), frame_width, frame_height,
                 scene["start_frame"], scene["end_frame"]):
@@ -795,30 +840,47 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
                         -track.get("id", 0),
                     ),
                 )
-                scene["target_box"] = median_box(
-                    focus, scene["start_frame"], scene["end_frame"])
-            if face_paths:
-                scene["face_boxes"] = _face_path(
-                    focus, scene["start_frame"], scene["end_frame"])
-            if zoom_faces:
-                scene["focus_face"] = median_box(
-                    focus, scene["start_frame"], scene["end_frame"])
-            scene["speaker"] = {
-                "kind": "unsplit",
-                "reason": "same-crop-scored" if scores else "same-crop",
-                "tracks": len(tracks),
-                "track_id": focus.get("id"),
-            }
-            log(f"   speaker-focus: scene {idx + 1} has {len(tracks)} faces in "
-                f"one crop; "
-                + ("scored active speaker without splitting"
-                   if scores else "skipping speaker score"))
-            cover_scene([scene], full)
-            out.append(scene)
-            debug[idx] = {"tracks": tracks, "scores": scores, "segments": None,
-                          "start_frame": span[0]}
-            continue
-        scores = score_speaking(video_path, scene, tracks, fps, log=log)
+            new_box = (
+                median_box(focus, scene["start_frame"], scene["end_frame"])
+                if scores else None
+            )
+            # Recentering on the louder face can push the other host out of
+            # the 9:16 crop. That used to lock the listener for the whole
+            # scene (Astra run-005: speaker clipped at the edge, no later pan).
+            retarget_excludes = (
+                new_box is not None
+                and not faces_share_one_crop(
+                    tracks, new_box, frame_width, frame_height,
+                    scene["start_frame"], scene["end_frame"])
+            )
+            if not retarget_excludes:
+                if new_box is not None:
+                    scene["target_box"] = new_box
+                if face_paths:
+                    scene["face_boxes"] = _face_path(
+                        focus, scene["start_frame"], scene["end_frame"])
+                if zoom_faces:
+                    scene["focus_face"] = median_box(
+                        focus, scene["start_frame"], scene["end_frame"])
+                scene["speaker"] = {
+                    "kind": "unsplit",
+                    "reason": "same-crop-scored" if scores else "same-crop",
+                    "tracks": len(tracks),
+                    "track_id": focus.get("id"),
+                }
+                log(f"   speaker-focus: scene {idx + 1} has {len(tracks)} faces in "
+                    f"one crop; "
+                    + ("scored active speaker without splitting"
+                       if scores else "skipping speaker score"))
+                cover_scene([scene], full)
+                out.append(scene)
+                debug[idx] = {"tracks": tracks, "scores": scores, "segments": None,
+                              "start_frame": span[0]}
+                continue
+            log(f"   speaker-focus: scene {idx + 1} retarget would drop another "
+                f"face; splitting speaker turns")
+        if not scores:
+            scores = score_speaking(video_path, scene, tracks, fps, log=log)
         if not scores:
             log(f"   speaker-focus: scene {idx + 1} tracked {len(tracks)} faces "
                 f"but could not score speakers; keeping scene-level framing")
