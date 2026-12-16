@@ -46,6 +46,14 @@ SCREEN_FACE_OVERLAP_FRAC = 0.55
 # captures with a tiny webcam strip were getting pulled into the browser pane
 # (Astra run-002: moses / H3 desktop clips).
 OBJECT_COMPOSE_MAX_AREA_RATIO = 4.0
+# Desktop PiP: faces whose centre sits in the bottom this fraction of the
+# frame and whose box is small vs the canvas are treated as webcam-strip
+# talkers (Astra run-003: moses / temptation still framed the browser).
+WEBCAM_STRIP_BOTTOM_FRAC = 0.42
+WEBCAM_STRIP_MAX_AREA_FRAC = 0.10
+# Refuse TRACK on a lone screen/laptop that already covers most of the frame
+# — that recreates letterboxed desktop with a tiny webcam at the bottom.
+OBJECT_TRACK_MAX_AREA_FRAC = 0.45
 
 # Lazy-loaded models — initialized on first use so that importing the module
 # or running --help doesn't trigger heavyweight model loading.
@@ -431,6 +439,36 @@ def person_looks_like_screen_face(obj, object_boxes):
     return face_mostly_inside_object(obj.get('face_box'), object_boxes)
 
 
+def webcam_strip_people(scene_analysis, frame_width=None, frame_height=None,
+                        bottom_frac=WEBCAM_STRIP_BOTTOM_FRAC,
+                        max_area_frac=WEBCAM_STRIP_MAX_AREA_FRAC):
+    """People that look like a desktop picture-in-picture webcam strip.
+
+    Small face/person boxes centered in the lower band of a wide desktop
+    capture — typical host cams under a browser share. Used when every YOLO
+    "person" otherwise sits on a Reddit/YouTube thumbnail.
+    """
+    if not scene_analysis or not frame_width or not frame_height:
+        return []
+    frame_area = float(frame_width) * float(frame_height)
+    if frame_area <= 0:
+        return []
+    y_cut = (1.0 - float(bottom_frac)) * float(frame_height)
+    max_area = float(max_area_frac) * frame_area
+    out = []
+    for obj in scene_analysis:
+        box = obj.get('face_box') or obj.get('person_box')
+        if not box:
+            continue
+        cy = (float(box[1]) + float(box[3])) / 2.0
+        if cy < y_cut:
+            continue
+        if _box_area(box) > max_area:
+            continue
+        out.append(obj)
+    return out
+
+
 def prefer_live_people(scene_analysis, object_boxes=None,
                        frame_width=None, frame_height=None):
     """Drop screen-thumbnail people when any live studio person remains.
@@ -438,17 +476,21 @@ def prefer_live_people(scene_analysis, object_boxes=None,
     Astra reviews of desk-cam + Reddit/browser shares showed YOLO treating
     faces inside the monitor as people and winning the crop. When both live
     and on-screen faces exist, ignore the screen faces for framing. If every
-    detection is on a screen, keep them (screen-share-only shot).
+    detection is on a screen, keep them (screen-share-only shot) unless a
+    bottom-of-frame webcam strip is also present — then prefer the strip.
     """
     if not scene_analysis:
         return scene_analysis
-    object_boxes = screens_for_face_demotion(
+    demote = screens_for_face_demotion(
         object_boxes, frame_width, frame_height)
-    if not object_boxes:
+    if not demote:
         return scene_analysis
     live = [obj for obj in scene_analysis
-            if not person_looks_like_screen_face(obj, object_boxes)]
-    return live if live else scene_analysis
+            if not person_looks_like_screen_face(obj, demote)]
+    if live:
+        return live
+    strip = webcam_strip_people(scene_analysis, frame_width, frame_height)
+    return strip if strip else scene_analysis
 
 
 def densest_track_target(scene_analysis, object_boxes=None,
@@ -481,13 +523,26 @@ def densest_track_target(scene_analysis, object_boxes=None,
         pb = obj['person_box']
         return max(0, pb[2] - pb[0]) * max(0, pb[3] - pb[1])
 
+    strip_ids = {
+        id(obj) for obj in webcam_strip_people(
+            scene_analysis, frame_width, frame_height)
+    }
+
     def rank(obj):
         fb = obj.get('face_box')
         on_screen = 1 if face_mostly_inside_object(fb, demote_boxes) else 0
+        in_strip = 1 if id(obj) in strip_ids else 0
         # Prefer live faces (on_screen=0) over faces painted on a monitor.
-        # Face area outranks motion so a quiet webcam talker beats a large
-        # browser panel that YOLO labeled as a person without a good face.
-        return (-on_screen, face_area(obj), obj.get('motion', 0.0), person_area(obj))
+        # Webcam-strip faces beat mid-frame thumbnail faces. Face area
+        # outranks motion so a quiet webcam talker beats a large browser
+        # panel that YOLO labeled as a person without a good face.
+        return (
+            -on_screen,
+            in_strip,
+            face_area(obj),
+            obj.get('motion', 0.0),
+            person_area(obj),
+        )
 
     best = max(scene_analysis, key=rank)
     return best.get('face_box') or best['person_box']
@@ -601,12 +656,18 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
         # Prefer a full-bleed crop on a detected screen/device over black bars.
         # Pick the largest prop (usually the in-shot display); enclosing every
         # distant phone/TV would recreate the too-wide letterbox problem.
-        if group_framing == 'fill' and object_boxes:
-            best = max(
-                object_boxes,
-                key=lambda b: max(0, b[2] - b[0]) * max(0, b[3] - b[1]),
-            )
-            return 'TRACK', best
+        # Skip near-full-frame "desktop" boxes — tracking them leaves the
+        # host webcam as a tiny strip (Astra run-003 moses / temptation).
+        if group_framing == 'fill' and object_boxes and frame_width:
+            frame_area = float(frame_width) * float(frame_height or 1)
+            candidates = [
+                b for b in object_boxes
+                if frame_area <= 0
+                or _box_area(b) <= OBJECT_TRACK_MAX_AREA_FRAC * frame_area
+            ]
+            if candidates:
+                best = max(candidates, key=_box_area)
+                return 'TRACK', best
         return 'LETTERBOX', None
     if num_people == 1:
         target_box = scene_analysis[0]['face_box'] or scene_analysis[0]['person_box']

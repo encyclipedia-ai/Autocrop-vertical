@@ -192,6 +192,40 @@ class CropModeTests(unittest.TestCase):
             [live], object_boxes=laptop, frame_width=1920, frame_height=1080)
         self.assertEqual(box, live["face_box"])
 
+    def test_prefer_webcam_strip_over_screen_only_thumbnails(self):
+        # Moses/temptation layout: YOLO only "people" are faces in the
+        # browser, plus a tiny host cam along the bottom.
+        thumb = {
+            "person_box": [400, 120, 700, 420],
+            "face_box": [480, 160, 600, 300],
+            "motion": 0.4,
+        }
+        webcam = {
+            "person_box": [80, 900, 220, 1060],
+            "face_box": [100, 920, 180, 1000],
+            "motion": 0.05,
+        }
+        # Bounded laptop (not full-frame) so thumbnails demote as on-screen.
+        laptop = [[200, 40, 1700, 820]]
+        kept = main.prefer_live_people(
+            [thumb, webcam], object_boxes=laptop,
+            frame_width=1920, frame_height=1080)
+        self.assertEqual(kept, [webcam])
+        strategy, box = main.decide_cropping_strategy(
+            [thumb, webcam], frame_height=1080, motion_threshold=0.5,
+            crop_mode="auto", frame_width=1920, group_framing="fill",
+            object_boxes=laptop)
+        self.assertEqual(strategy, "TRACK")
+        self.assertEqual(box, webcam["face_box"])
+
+    def test_fill_skips_near_full_frame_lone_object(self):
+        desktop = [20, 10, 1900, 1000]  # huge share of 1920x1080
+        strategy, box = main.decide_cropping_strategy(
+            [], 1080, crop_mode="auto", frame_width=1920,
+            group_framing="fill", object_boxes=[desktop])
+        self.assertEqual(strategy, "LETTERBOX")
+        self.assertIsNone(box)
+
     def test_fill_tracks_lone_object_when_nobody_detected(self):
         screen = [40, 20, 120, 80]
         strategy, box = main.decide_cropping_strategy(
