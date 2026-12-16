@@ -218,6 +218,31 @@ class CropModeTests(unittest.TestCase):
         self.assertEqual(strategy, "TRACK")
         self.assertEqual(box, webcam["face_box"])
 
+    def test_near_full_frame_laptop_strip_beats_large_browser_face(self):
+        # run-004: whole desktop labeled laptop → demotion skipped; without
+        # an explicit strip preference the huge Reddit face wins.
+        thumb = {
+            "person_box": [500, 80, 900, 500],
+            "face_box": [560, 120, 820, 420],  # large mid-frame
+            "motion": 0.3,
+        }
+        webcam = {
+            "person_box": [700, 920, 900, 1060],
+            "face_box": [740, 940, 860, 1040],
+            "motion": 0.05,
+        }
+        laptop = [[0, 0, 1920, 1040]]  # ~96% of frame
+        kept = main.prefer_live_people(
+            [thumb, webcam], object_boxes=laptop,
+            frame_width=1920, frame_height=1080)
+        self.assertEqual(kept, [webcam])
+        strategy, box = main.decide_cropping_strategy(
+            [thumb, webcam], frame_height=1080, motion_threshold=0.5,
+            crop_mode="auto", frame_width=1920, group_framing="fill",
+            object_boxes=laptop)
+        self.assertEqual(strategy, "TRACK")
+        self.assertEqual(box, webcam["face_box"])
+
     def test_fill_skips_near_full_frame_lone_object(self):
         desktop = [20, 10, 1900, 1000]  # huge share of 1920x1080
         strategy, box = main.decide_cropping_strategy(

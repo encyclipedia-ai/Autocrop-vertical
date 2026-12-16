@@ -49,8 +49,12 @@ OBJECT_COMPOSE_MAX_AREA_RATIO = 4.0
 # Desktop PiP: faces whose centre sits in the bottom this fraction of the
 # frame and whose box is small vs the canvas are treated as webcam-strip
 # talkers (Astra run-003: moses / temptation still framed the browser).
-WEBCAM_STRIP_BOTTOM_FRAC = 0.42
-WEBCAM_STRIP_MAX_AREA_FRAC = 0.10
+WEBCAM_STRIP_BOTTOM_FRAC = 0.45
+WEBCAM_STRIP_MAX_AREA_FRAC = 0.15
+# YOLO often labels an entire desktop share as one laptop (≥ this fraction).
+# Those boxes are skipped for screen-face demotion, so strip faces must win
+# explicitly (Astra run-004 moses still framed the browser).
+NEAR_FULL_FRAME_SCREEN_FRAC = 0.65
 # Refuse TRACK on a lone screen/laptop that already covers most of the frame
 # — that recreates letterboxed desktop with a tiny webcam at the bottom.
 OBJECT_TRACK_MAX_AREA_FRAC = 0.45
@@ -429,7 +433,24 @@ def screens_for_face_demotion(object_boxes, frame_width=None, frame_height=None)
     frame_area = float(frame_width) * float(frame_height)
     if frame_area <= 0:
         return object_boxes
-    return [ob for ob in object_boxes if _box_area(ob) < 0.65 * frame_area]
+    return [
+        ob for ob in object_boxes
+        if _box_area(ob) < NEAR_FULL_FRAME_SCREEN_FRAC * frame_area
+    ]
+
+
+def has_near_full_frame_screen(object_boxes, frame_width=None, frame_height=None):
+    """True when YOLO labeled nearly the whole canvas as a screen/laptop."""
+    object_boxes = object_boxes or []
+    if not object_boxes or not frame_width or not frame_height:
+        return False
+    frame_area = float(frame_width) * float(frame_height)
+    if frame_area <= 0:
+        return False
+    return any(
+        _box_area(ob) >= NEAR_FULL_FRAME_SCREEN_FRAC * frame_area
+        for ob in object_boxes
+    )
 
 
 def person_looks_like_screen_face(obj, object_boxes):
@@ -478,18 +499,26 @@ def prefer_live_people(scene_analysis, object_boxes=None,
     and on-screen faces exist, ignore the screen faces for framing. If every
     detection is on a screen, keep them (screen-share-only shot) unless a
     bottom-of-frame webcam strip is also present — then prefer the strip.
+
+    Near-full-frame laptop labels skip demotion (they'd mark the webcam as
+    on-screen too). In that desktop-share case, strip faces still win over
+    large mid-frame browser thumbnails (run-004 moses / temptation).
     """
     if not scene_analysis:
         return scene_analysis
+    strip = webcam_strip_people(scene_analysis, frame_width, frame_height)
     demote = screens_for_face_demotion(
         object_boxes, frame_width, frame_height)
-    if not demote:
+    if has_near_full_frame_screen(object_boxes, frame_width, frame_height):
+        if strip:
+            return strip
         return scene_analysis
+    if not demote:
+        return strip if strip else scene_analysis
     live = [obj for obj in scene_analysis
             if not person_looks_like_screen_face(obj, demote)]
     if live:
         return live
-    strip = webcam_strip_people(scene_analysis, frame_width, frame_height)
     return strip if strip else scene_analysis
 
 
