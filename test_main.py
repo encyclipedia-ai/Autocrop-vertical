@@ -282,13 +282,16 @@ class CropModeTests(unittest.TestCase):
         self.assertEqual(strategy, "TRACK")
         self.assertEqual(box, webcam["face_box"])
 
-    def test_fill_skips_near_full_frame_lone_object(self):
+    def test_fill_tracks_bottom_strip_when_near_full_frame_lone_object(self):
+        # YOLO missed PiP hosts → still TRACK the bottom strip, not letterbox.
         desktop = [20, 10, 1900, 1000]  # huge share of 1920x1080
         strategy, box = main.decide_cropping_strategy(
             [], 1080, crop_mode="auto", frame_width=1920,
             group_framing="fill", object_boxes=[desktop])
-        self.assertEqual(strategy, "LETTERBOX")
-        self.assertIsNone(box)
+        self.assertEqual(strategy, "TRACK")
+        self.assertIsNotNone(box)
+        cy = (box[1] + box[3]) / 2.0
+        self.assertGreaterEqual(cy, 1080 * (1 - main.WEBCAM_STRIP_BOTTOM_FRAC))
 
     def test_fill_tracks_lone_object_when_nobody_detected(self):
         screen = [40, 20, 120, 80]

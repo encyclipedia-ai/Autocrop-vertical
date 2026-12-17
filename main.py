@@ -38,7 +38,7 @@ OBJECT_COMPOSE_MAX_GAP_FRAC = 0.45
 # from either vertical edge after object-compose. Astra framing reviews on
 # podcast/desk-cam shorts flagged cut-off faces when face+screen unions
 # parked the webcam on the crop edge.
-FACE_SAFE_MARGIN_FRAC = 0.20
+FACE_SAFE_MARGIN_FRAC = 0.24
 # A face whose area mostly overlaps a YOLO tv/laptop/phone is treated as
 # on-screen content (Reddit/browser thumbnails), not a live speaker.
 SCREEN_FACE_OVERLAP_FRAC = 0.55
@@ -465,6 +465,27 @@ def person_looks_like_screen_face(obj, object_boxes):
     return face_mostly_inside_object(obj.get('face_box'), object_boxes)
 
 
+def bottom_strip_target_box(frame_width, frame_height,
+                            strip_frac=WEBCAM_STRIP_BOTTOM_FRAC):
+    """Synthetic face box in the desktop PiP band when YOLO missed hosts.
+
+    Face-zoom will punch this into a full-bleed 9:16 instead of letterboxing
+    a near-full-frame browser share with empty black bars.
+    """
+    strip_h = float(strip_frac) * float(frame_height)
+    y1 = float(frame_height) - strip_h
+    face_h = min(strip_h * 0.55, float(frame_height) * 0.18)
+    face_w = face_h * 0.75
+    cx = float(frame_width) / 2.0
+    cy = y1 + strip_h * 0.42
+    return [
+        cx - face_w / 2.0,
+        cy - face_h / 2.0,
+        cx + face_w / 2.0,
+        cy + face_h / 2.0,
+    ]
+
+
 def webcam_strip_people(scene_analysis, frame_width=None, frame_height=None,
                         bottom_frac=WEBCAM_STRIP_BOTTOM_FRAC,
                         max_area_frac=WEBCAM_STRIP_MAX_AREA_FRAC):
@@ -718,6 +739,13 @@ def decide_cropping_strategy(scene_analysis, frame_height, motion_threshold=0.5,
         # distant phone/TV would recreate the too-wide letterbox problem.
         # Skip near-full-frame "desktop" boxes — tracking them leaves the
         # host webcam as a tiny strip (Astra run-003 moses / temptation).
+        # When the share is near-full-frame and YOLO missed the PiP hosts,
+        # TRACK a synthetic bottom-strip face so face-zoom fills 9:16 instead
+        # of letterboxing black bars (Astra run-006 grieving-wife).
+        if (group_framing == 'fill' and frame_width and frame_height
+                and has_near_full_frame_screen(
+                    object_boxes, frame_width, frame_height)):
+            return 'TRACK', bottom_strip_target_box(frame_width, frame_height)
         if group_framing == 'fill' and object_boxes and frame_width:
             frame_area = float(frame_width) * float(frame_height or 1)
             candidates = [
