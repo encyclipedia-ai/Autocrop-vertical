@@ -38,7 +38,7 @@ OBJECT_COMPOSE_MAX_GAP_FRAC = 0.45
 # from either vertical edge after object-compose. Astra framing reviews on
 # podcast/desk-cam shorts flagged cut-off faces when face+screen unions
 # parked the webcam on the crop edge.
-FACE_SAFE_MARGIN_FRAC = 0.24
+FACE_SAFE_MARGIN_FRAC = 0.28
 # A face whose area mostly overlaps a YOLO tv/laptop/phone is treated as
 # on-screen content (Reddit/browser thumbnails), not a live speaker.
 SCREEN_FACE_OVERLAP_FRAC = 0.55
