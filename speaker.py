@@ -618,13 +618,18 @@ def crop_x_range(target_box, frame_width, frame_height):
 
 
 def faces_share_one_crop(tracks, target_box, frame_width, frame_height,
-                         start_frame, end_frame):
-    """True when every face's median center fits in the current TRACK crop.
+                         start_frame, end_frame, require_full_face=False):
+    """True when every face's median box fits in the current TRACK crop.
 
     Scoring speakers only moves the frame when faces sit in different crops.
     Job e1db scored 191 multi-face scenes and 187 kept a single segment.
     LETTERBOX / no target always returns False: scoring may promote a talker
     out of letterbox onto a face, and that is a real framing change.
+
+    By default, keep the historical center-only test used to decide whether
+    scoring could change a scene's framing. A scored retarget may set
+    `require_full_face=True` so a crop that slices through another face is
+    rejected even when that face's center remains inside it.
     """
     if not tracks or len(tracks) < 2:
         return True
@@ -633,9 +638,13 @@ def faces_share_one_crop(tracks, target_box, frame_width, frame_height,
     x0, x1 = crop_x_range(target_box, frame_width, frame_height)
     for track in tracks:
         box = median_box(track, start_frame, end_frame)
-        cx = (box[0] + box[2]) / 2.0
-        if cx < x0 or cx > x1:
-            return False
+        if require_full_face:
+            if box[0] < x0 or box[2] > x1:
+                return False
+        else:
+            cx = (box[0] + box[2]) / 2.0
+            if cx < x0 or cx > x1:
+                return False
     return True
 
 
@@ -851,7 +860,8 @@ def apply_speaker_focus(video_path, scenes_analysis, fps, frame_height,
                 new_box is not None
                 and not faces_share_one_crop(
                     tracks, new_box, frame_width, frame_height,
-                    scene["start_frame"], scene["end_frame"])
+                    scene["start_frame"], scene["end_frame"],
+                    require_full_face=True)
             )
             if not retarget_excludes:
                 if new_box is not None:

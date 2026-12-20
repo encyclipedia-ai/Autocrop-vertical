@@ -464,6 +464,67 @@ class SceneSplitting(unittest.TestCase):
         self.assertEqual([s["speaker"]["track_id"] for s in out], [0, 1])
         self.assertEqual(out[1]["boundary_source"], "speaker-turn")
 
+    def test_scored_retarget_rejects_partial_face_even_when_center_fits(self):
+        # The retargeted crop is x=[196, 804]. The right face center (790)
+        # fits, but its right edge (830) would be cut off.
+        scene = self.scene()
+        scene["strategy"] = "TRACK"
+        scene["target_box"] = [341, 0, 949, 1080]
+        tracks = [
+            {"id": 0, "first": 0, "last": 239,
+             "boxes": {n: [460, 200, 540, 320] for n in range(240)}},
+            {"id": 1, "first": 0, "last": 239,
+             "boxes": {n: [750, 200, 830, 320] for n in range(240)}},
+        ]
+        score_calls = []
+        original = (speaker.track_faces, speaker.score_speaking)
+        speaker.track_faces = lambda *a, **k: tracks
+        speaker.score_speaking = lambda *a, **k: score_calls.append(True) or scores(
+            240, t0=[(0, 139)], t1=[(139, 240)])
+        try:
+            out, _ = speaker.apply_speaker_focus(
+                "unused.mp4", [scene], FPS, 1080,
+                lambda a, h: ("TRACK", [341, 0, 949, 1080]),
+                min_dwell_sec=1.0, log=lambda *_: None, frame_width=1920)
+        finally:
+            speaker.track_faces, speaker.score_speaking = original
+
+        self.assertEqual(score_calls, [True])
+        self.assertEqual([s["speaker"]["track_id"] for s in out], [0, 1])
+        self.assertEqual(
+            [(s["start_frame"], s["end_frame"]) for s in out],
+            [(0, 140), (140, 240)],
+        )
+        self.assertEqual(out[0]["target_box"], [460, 200, 540, 320])
+        self.assertEqual(out[1]["target_box"], [750, 200, 830, 320])
+        self.assertEqual(out[1]["boundary_source"], "speaker-turn")
+
+    def test_full_face_crop_check_is_strict_and_keeps_default_center_mode(self):
+        crop = [196, 0, 804, 1080]
+        safe = {"id": 0, "boxes": {0: [400, 200, 480, 320]}}
+        partial_right = {"id": 1, "boxes": {0: [750, 200, 830, 320]}}
+        edge_fit = {"id": 1, "boxes": {0: [724, 200, 804, 320]}}
+        partial_left = {"id": 1, "boxes": {0: [170, 200, 250, 320]}}
+        self.assertTrue(speaker.faces_share_one_crop(
+            [safe, partial_right], crop, 1920, 1080, 0, 1))
+        self.assertFalse(speaker.faces_share_one_crop(
+            [safe, partial_right], crop, 1920, 1080, 0, 1, require_full_face=True))
+        self.assertTrue(speaker.faces_share_one_crop(
+            [safe, edge_fit], crop, 1920, 1080, 0, 1, require_full_face=True))
+        self.assertFalse(speaker.faces_share_one_crop(
+            [safe, partial_left], crop, 1920, 1080, 0, 1, require_full_face=True))
+
+        # Source-edge clamp: exact fit remains valid; a one-pixel overhang does not.
+        edge_fit = {"id": 1, "boxes": {0: [560, 200, 608, 320]}}
+        edge_overhang = {"id": 1, "boxes": {0: [560, 200, 609, 320]}}
+        edge_target = [0, 0, 20, 1080]
+        self.assertTrue(speaker.faces_share_one_crop(
+            [safe, edge_fit], edge_target, 1920, 1080, 0, 1,
+            require_full_face=True))
+        self.assertFalse(speaker.faces_share_one_crop(
+            [safe, edge_overhang], edge_target, 1920, 1080, 0, 1,
+            require_full_face=True))
+
     def test_tracks_worth_scoring_demotes_faces_on_screens(self):
         live = {"id": 0, "boxes": {n: [100, 100, 140, 150] for n in range(10)}}
         # Longer-lived face painted on a laptop — must not crowd out the webcam.
